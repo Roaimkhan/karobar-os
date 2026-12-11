@@ -22,6 +22,12 @@ import { ShopifyError } from "./types";
 
 const API_VERSION = process.env.SHOPIFY_API_VERSION ?? "2026-10";
 
+/**
+ * Online Store publication id per shop domain. Read once from the store, never
+ * assumed: a hard-coded id is accepted by Shopify and silently does nothing.
+ */
+const publicationCache = new Map<string, { id: string; name: string }>();
+
 const PRODUCT_FIELDS = /* GraphQL */ `
   fragment ProductCore on Product {
     id
@@ -342,6 +348,9 @@ export function createLiveShopifyClient(params: {
      * made purchasable this way, so we say that instead of pretending.
      */
     async onlineStorePublication() {
+      const cached = publicationCache.get(shopDomain);
+      if (cached) return cached;
+
       const data = await gql<{ publications: { nodes: Array<{ id: string; name: string }> } }>(
         /* GraphQL */ `
           query OnlineStoreChannel {
@@ -356,6 +365,9 @@ export function createLiveShopifyClient(params: {
           "This store has no Online Store sales channel, so products cannot be published to a storefront.",
         );
       }
+      // Cached: the id is stable, and re-querying it on every publish is a wasted
+      // round trip. Never invented, always resolved from the store itself.
+      publicationCache.set(shopDomain, found);
       return found;
     },
 
@@ -371,6 +383,22 @@ export function createLiveShopifyClient(params: {
       );
       const node = data.products.nodes?.[0];
       return node ? mapProduct(node, shopDomain) : null;
+    },
+
+    /** Whether the product currently has the Online Store publication. */
+    async isPublishedToOnlineStore(id: string) {
+      const publication = await this.onlineStorePublication();
+      const data = await gql<{
+        product: { publishedOnPublication: boolean } | null;
+      }>(
+        /* GraphQL */ `
+          query IsPublished($id: ID!, $publicationId: ID!) {
+            product(id: $id) { publishedOnPublication(publicationId: $publicationId) }
+          }
+        `,
+        { id, publicationId: publication.id },
+      );
+      return Boolean(data.product?.publishedOnPublication);
     },
 
     async getInventoryBySku(skus: string[]) {

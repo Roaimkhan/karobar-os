@@ -123,6 +123,29 @@ export async function createShopifyDraftIdempotent(params: {
       tags: [...new Set([...input.tags, marker])],
     });
 
+    // Creating a product is not publishing it. `status: ACTIVE` only makes it
+    // visible in the admin; without a publication the product has NO sales
+    // channels and never appears on the Online Store. This is the step that puts
+    // it on the storefront.
+    // Verified, not assumed: `publishablePublish` reports success even when the
+    // publication id is wrong, so the product is read back and checked. One retry
+    // on the same product id — never a second product.
+    let published = false;
+    let publishError: string | null = null;
+    for (let attempt = 0; attempt < 2 && !published; attempt += 1) {
+      try {
+        await client.productPublish(product.id);
+        published = await client.isPublishedToOnlineStore(product.id);
+        if (!published) publishError = "Shopify accepted the publish but the product is not on the Online Store.";
+      } catch (err) {
+        publishError = err instanceof Error ? err.message : "Publishing to the Online Store failed.";
+      }
+    }
+    if (!published && publishError) {
+      // Product id only — never credentials or tokens.
+      console.warn(`[shopify] publish to Online Store failed for ${product.id}: ${publishError}`);
+    }
+
     // Shopify creates every variant at 0 and ignores a quantity in productCreate,
     // so the merchant's stated stock is applied as a real inventory level here.
     // A failure on this step must not fail the publish: the product exists and is
@@ -145,7 +168,13 @@ export async function createShopifyDraftIdempotent(params: {
     await finishWrite(db, storeId, idempotencyKey, {
       status: "succeeded",
       gid: product.id,
-      summary: { handle: product.handle, status: product.status, variants: product.variants.length },
+      summary: {
+        handle: product.handle,
+        status: product.status,
+        variants: product.variants.length,
+        published,
+        publish_error: publishError,
+      },
     });
 
     if (claimed?.id) {

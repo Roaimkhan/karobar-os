@@ -3,6 +3,7 @@ import "server-only";
 import { AppError } from "@/lib/errors";
 import { adminClient } from "@/lib/supabase/admin";
 import { enqueueDraftJob, executeCreateShopifyDraftJob } from "@/lib/shopify-draft";
+import { getShopifyClient } from "@/lib/shopify";
 
 /**
  * Turns the latest generated preview into a published Shopify product.
@@ -32,7 +33,26 @@ export async function createShopifyDraftForProduct(params: {
   if (!product.store_id) throw new AppError("no_store", 409, "Connect a Shopify store first.");
 
   // Idempotent: a product that already has a Shopify id is not written twice.
+  // It IS re-published, because anything created before publication was wired in
+  // sits in the admin with no sales channel — pressing Upload again is how the
+  // merchant gets it onto the storefront without creating a duplicate.
   if (product.shopify_product_id) {
+    try {
+      const { data: storeRow } = await db
+        .from("stores")
+        .select("shop_domain")
+        .eq("id", product.store_id)
+        .eq("org_id", params.orgId)
+        .maybeSingle();
+      const client = await getShopifyClient({
+        storeId: product.store_id as string,
+        orgId: params.orgId,
+        shopDomain: (storeRow?.shop_domain as string | undefined) ?? "",
+      });
+      await client.productPublish(product.shopify_product_id as string);
+    } catch {
+      /* listing unchanged; channel problems surface on a fresh publish */
+    }
     return {
       shopifyProductId: product.shopify_product_id as string,
       adminUrl: (product.shopify_admin_url as string | null) ?? null,

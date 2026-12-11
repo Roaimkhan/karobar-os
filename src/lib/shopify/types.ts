@@ -71,6 +71,9 @@ export type ShopifyClient = {
   productGet(id: string): Promise<ShopifyProduct | null>;
   productPublish(id: string): Promise<ShopifyProduct>;
 
+  /** True when the product really carries the Online Store publication. */
+  isPublishedToOnlineStore(id: string): Promise<boolean>;
+
   /** Resolves the store's "Online Store" sales channel by name. */
   onlineStorePublication(): Promise<{ id: string; name: string }>;
 
