@@ -225,7 +225,15 @@ export async function storeCredential(params: {
     { onConflict: "store_id" },
   );
 
-  if (error) throw new AppError("credential_store_failed", 500, "Could not save Shopify credentials");
+  if (error) {
+    // Carry the database's own reason into the message. It is a column/constraint
+    // complaint, never token material, and without it a failed write is invisible.
+    throw new AppError(
+      "credential_store_failed",
+      500,
+      `Could not save Shopify credentials: ${error.message ?? "unknown database error"}`,
+    );
+  }
 }
 
 export async function getCredentialSummary(storeId: string): Promise<StoredCredential | null> {

@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 
 import { appBaseUrl, shopifyOAuthConfigured } from "@/lib/shopify/oauth";
+import { tokenEncryptionKeyStatus } from "@/lib/crypto";
 
 /**
  * Liveness probe. Unauthenticated by necessity, so it deliberately reports only
@@ -22,10 +23,11 @@ export async function GET(req: Request) {
     req.headers.get("host"),
   )}/api/v1/shopify/callback`;
 
+  const keyStatus = tokenEncryptionKeyStatus();
+
   return NextResponse.json({
     status: "ok",
     version: process.env.APP_VERSION ?? "dev",
-    shopify_mode: (process.env.SHOPIFY_MODE ?? "mock").toLowerCase(),
     ai_text_provider: gemini ? "gemini" : "local",
     checks: {
       supabase_env:
@@ -33,8 +35,10 @@ export async function GET(req: Request) {
           ? "ok"
           : "missing",
       service_role: process.env.SUPABASE_SERVICE_ROLE_KEY ? "ok" : "missing",
-      token_encryption_key:
-        process.env.TOKEN_ENCRYPTION_KEY || process.env.SHOPIFY_TOKEN_ENC_KEY ? "ok" : "missing",
+      // Reports the same check the encryptor uses, plus WHICH variable resolved,
+      // because "unset" and "set but malformed" need different fixes.
+      token_encryption_key: keyStatus.ok ? "ok" : keyStatus.problem,
+      token_encryption_key_source: keyStatus.source,
       gemini_configured: gemini ? "ok" : "absent",
       shopify_oauth: shopifyOAuthConfigured() ? "ok" : "missing",
       shopify_redirect_uri: redirectUri,

@@ -4,6 +4,7 @@ import { randomBytes } from "node:crypto";
 import { adminClient } from "@/lib/supabase/admin";
 import { AppError } from "@/lib/errors";
 import { storeCredential } from "./credentials";
+import { getShopifyClient } from "./index";
 import { normalizeShopDomain, verifyOAuthHmac } from "./hmac";
 
 export { normalizeShopDomain, verifyOAuthHmac, buildHmacMessage } from "./hmac";
@@ -203,13 +204,141 @@ export async function exchangeCodeForToken(params: {
   };
 }
 
-/** Persist the connection, sealing tokens. Scoped to the org from OAuth state. */
+// ---------------------------------------------------------------------------
+// Durable connection diagnostics
+//
+// Vercel request logs on this plan carry only platform noise and expire within
+// hours, so a failed install must explain itself from the database alone. These
+// two helpers are the only writers of `connection_attempts`, and they are called
+// on every terminal path — success included, so "it worked once" is provable.
+// ---------------------------------------------------------------------------
+
+export type ConnectionGrant = "authorization_code" | "client_credentials" | "custom_token";
+
+export async function recordConnectionAttempt(params: {
+  orgId: string;
+  userId: string | null;
+  shopDomain: string;
+  grant: ConnectionGrant;
+  status: "started" | "succeeded" | "failed";
+  code?: string | null;
+  detail?: string | null;
+  requestId?: string | null;
+}): Promise<void> {
+  try {
+    await adminClient()
+      .from("connection_attempts")
+      .insert({
+        org_id: params.orgId,
+        user_id: params.userId,
+        shop_domain: params.shopDomain,
+        grant_type: params.grant,
+        status: params.status,
+        reason_code: params.code ?? null,
+        // Never let a stack trace or upstream body land here; callers pass a
+        // short merchant-readable sentence.
+        reason_detail: params.detail ? params.detail.slice(0, 500) : null,
+        request_id: params.requestId ?? null,
+        resolved_at: params.status === "started" ? null : new Date().toISOString(),
+      });
+  } catch {
+    // Diagnostics must never be the reason a connect fails.
+  }
+}
+
+/** Persist a failure on the store row AND in the attempt log, then audit it. */
+export async function recordFailure(params: {
+  orgId: string;
+  userId: string | null;
+  shopDomain: string;
+  grant: ConnectionGrant;
+  code: string;
+  detail: string;
+  storeId?: string | null;
+  requestId?: string | null;
+}): Promise<void> {
+  const db = adminClient();
+
+  if (params.storeId) {
+    try {
+      await db
+        .from("stores")
+        .update({ connection_status: "error", last_error: `${params.code}: ${params.detail}`.slice(0, 500) })
+        .eq("id", params.storeId)
+        .eq("org_id", params.orgId);
+    } catch {
+      /* best effort */
+    }
+  }
+
+  await recordConnectionAttempt({
+    orgId: params.orgId,
+    userId: params.userId,
+    shopDomain: params.shopDomain,
+    grant: params.grant,
+    status: "failed",
+    code: params.code,
+    detail: params.detail,
+    requestId: params.requestId,
+  });
+
+  try {
+    await db.from("audit_log").insert({
+      org_id: params.orgId,
+      actor_type: "user",
+      actor_id: params.userId,
+      action: "store.connect_failed",
+      entity_type: "store",
+      entity_id: params.storeId ?? null,
+      after: { shop_domain: params.shopDomain, grant: params.grant, code: params.code },
+      metadata: { detail: params.detail.slice(0, 500), request_id: params.requestId ?? null },
+    });
+  } catch {
+    /* best effort */
+  }
+}
+
+async function recordSuccess(params: {
+  orgId: string;
+  userId: string | null;
+  shopDomain: string;
+  grant: ConnectionGrant;
+  requestId?: string | null;
+}): Promise<void> {
+  await recordConnectionAttempt({
+    orgId: params.orgId,
+    userId: params.userId,
+    shopDomain: params.shopDomain,
+    grant: params.grant,
+    status: "succeeded",
+    requestId: params.requestId,
+  });
+}
+
+/**
+ * Persist the connection, sealing tokens, then prove it works.
+ *
+ * ORDER IS THE BUG FIX. The previous version upserted `connection_status:
+ * "connected"` and *then* wrote the credential. When the credential write threw,
+ * the store was already green — a merchant saw a connected store holding no
+ * token, and the only trace of the failure was a redirect parameter and a log
+ * line that expires. Now:
+ *
+ *   1. resolve/create the store row in a NON-connected state,
+ *   2. write the sealed credential,
+ *   3. probe Shopify with that credential,
+ *   4. only then mark the store `connected` and stamp `last_verified_at`.
+ *
+ * Every failure is written to `stores.last_error` and `connection_attempts`
+ * before it is rethrown, so diagnosis never depends on Vercel logs.
+ */
 export async function completeOAuthInstall(params: {
   orgId: string;
   userId: string;
   shopDomain: string;
   token: Awaited<ReturnType<typeof exchangeCodeForToken>>;
-}): Promise<{ storeId: string }> {
+  requestId?: string;
+}): Promise<{ storeId: string; shopName: string; shopCurrency: string | null }> {
   const db = adminClient();
 
   const { data: claimed } = await db
@@ -223,6 +352,9 @@ export async function completeOAuthInstall(params: {
     throw new AppError("store_claimed", 409, "This store is already connected to another workspace.");
   }
 
+  // Step 1 — the row exists but is NOT connected yet. `error` is the honest
+  // transient state: if the process dies between here and step 4, the merchant
+  // sees a store that needs attention, not a green badge over nothing.
   const { data: store, error } = await db
     .from("stores")
     .upsert(
@@ -230,10 +362,10 @@ export async function completeOAuthInstall(params: {
         org_id: params.orgId,
         platform: "shopify",
         shop_domain: params.shopDomain,
-        connection_status: "connected",
+        connection_status: "error",
         scopes: params.token.scopes,
         created_by: params.userId,
-        last_error: null,
+        last_error: "install_incomplete",
       },
       { onConflict: "org_id,shop_domain" },
     )
@@ -242,30 +374,122 @@ export async function completeOAuthInstall(params: {
 
   if (error || !store) throw new AppError("store_save_failed", 500, "Could not save the store connection");
 
-  await storeCredential({
-    storeId: store.id,
-    accessToken: params.token.accessToken,
-    authMode: "oauth",
-    scopes: params.token.scopes,
-    accessTokenExpiresAt: params.token.accessTokenExpiresAt,
-    refreshToken: params.token.refreshToken,
-    refreshTokenExpiresAt: params.token.refreshTokenExpiresAt,
-  });
+  const storeId = store.id;
 
-  await db.from("audit_log").insert({
-    org_id: params.orgId,
-    actor_type: "user",
-    actor_id: params.userId,
-    action: "store.oauth_installed",
-    entity_type: "store",
-    entity_id: store.id,
-    after: {
-      shop_domain: params.shopDomain,
+  try {
+    // Step 2 — the credential. If this throws, nothing downstream runs and the
+    // store stays visibly unconnected.
+    await storeCredential({
+      storeId,
+      accessToken: params.token.accessToken,
+      authMode: "oauth",
       scopes: params.token.scopes,
-      expiring: Boolean(params.token.accessTokenExpiresAt),
-    },
-    metadata: {},
-  });
+      accessTokenExpiresAt: params.token.accessTokenExpiresAt,
+      refreshToken: params.token.refreshToken,
+      refreshTokenExpiresAt: params.token.refreshTokenExpiresAt,
+    });
 
-  return { storeId: store.id };
+    // Step 3 — probe before claiming success. A token Shopify won't accept is
+    // not a connection.
+    let shopName = params.shopDomain.replace(/\.myshopify\.com$/, "");
+    let shopCurrency: string | null = null;
+    try {
+      const client = await getShopifyClient({
+        storeId,
+        orgId: params.orgId,
+        shopDomain: params.shopDomain,
+      });
+      const shop = await client.getShop();
+      shopName = shop.name || shopName;
+      shopCurrency = shop.currencyCode ?? null;
+    } catch (probeErr) {
+      await recordFailure({
+        orgId: params.orgId,
+        userId: params.userId,
+        shopDomain: params.shopDomain,
+        grant: "authorization_code",
+        code: probeErr instanceof AppError ? probeErr.code : "verification_failed",
+        detail: `Access was granted but Shopify would not accept the token: ${
+          probeErr instanceof AppError ? probeErr.message : "verification failed"
+        }`,
+        storeId,
+        requestId: params.requestId,
+      });
+      throw new AppError(
+        "shopify_verification_failed",
+        424,
+        "Shopify granted access, but the new token was rejected when we tested it. Please try connecting again.",
+      );
+    }
+
+    // Step 4 — now, and only now, the store is connected.
+    const { error: markErr } = await db
+      .from("stores")
+      .update({
+        connection_status: "connected",
+        shop_name: shopName,
+        shop_currency: shopCurrency,
+        last_verified_at: new Date().toISOString(),
+        last_error: null,
+        scopes: params.token.scopes,
+        created_by: params.userId,
+      })
+      .eq("id", storeId)
+      .eq("org_id", params.orgId);
+
+    if (markErr) {
+      await recordFailure({
+        orgId: params.orgId,
+        userId: params.userId,
+        shopDomain: params.shopDomain,
+        grant: "authorization_code",
+        code: "store_status_update_failed",
+        detail: `Credential stored, but the store row could not be marked connected: ${markErr.message}`,
+        storeId,
+        requestId: params.requestId,
+      });
+      throw new AppError("store_save_failed", 500, "Could not finish saving the connection.");
+    }
+
+    await db.from("audit_log").insert({
+      org_id: params.orgId,
+      actor_type: "user",
+      actor_id: params.userId,
+      action: "store.oauth_installed",
+      entity_type: "store",
+      entity_id: storeId,
+      after: {
+        shop_domain: params.shopDomain,
+        scopes: params.token.scopes,
+        expiring: Boolean(params.token.accessTokenExpiresAt),
+        verified: true,
+      },
+      metadata: { request_id: params.requestId ?? null },
+    });
+
+    await recordSuccess({
+      orgId: params.orgId,
+      userId: params.userId,
+      shopDomain: params.shopDomain,
+      grant: "authorization_code",
+      requestId: params.requestId,
+    });
+
+    return { storeId, shopName, shopCurrency };
+  } catch (err) {
+    // Anything that escapes still lands in the database, once.
+    if (!(err instanceof AppError)) {
+      await recordFailure({
+        orgId: params.orgId,
+        userId: params.userId,
+        shopDomain: params.shopDomain,
+        grant: "authorization_code",
+        code: "install_error",
+        detail: (err as Error)?.message ?? "Unknown failure while saving the connection",
+        storeId,
+        requestId: params.requestId,
+      });
+    }
+    throw err;
+  }
 }

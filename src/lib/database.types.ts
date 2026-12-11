@@ -90,6 +90,22 @@ export type StoreCredentialRow = {
   updated_at: string;
 };
 
+export type ConnectionGrant = "authorization_code" | "client_credentials" | "custom_token";
+
+export type ConnectionAttemptRow = {
+  id: string;
+  org_id: string;
+  user_id: string | null;
+  shop_domain: string;
+  grant_type: ConnectionGrant;
+  status: "started" | "succeeded" | "failed";
+  reason_code: string | null;
+  reason_detail: string | null;
+  request_id: string | null;
+  created_at: string;
+  resolved_at: string | null;
+};
+
 export type ShopifyOAuthStateRow = {
   state: string;
   org_id: string;
@@ -323,6 +339,7 @@ export type Database = {
       org_members: TableDef<OrgMemberRow, "org_id" | "user_id">;
       stores: TableDef<StoreRow, "org_id" | "shop_domain">;
       store_credentials: TableDef<StoreCredentialRow, "store_id" | "ct_b64" | "iv_b64" | "tag_b64">;
+      connection_attempts: TableDef<ConnectionAttemptRow, "org_id" | "shop_domain" | "grant_type" | "status">;
       shopify_oauth_states: TableDef<ShopifyOAuthStateRow, "state" | "org_id" | "user_id" | "shop_domain">;
       product_previews: TableDef<
         ProductPreviewRow,

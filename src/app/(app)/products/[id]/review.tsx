@@ -163,7 +163,9 @@ export function PreviewReview({
               {/* eslint-disable-next-line @next/next/no-img-element */}
               <img src={url} alt={`Studio image ${i + 1}`} />
               <figcaption>
-                {preview.image_provider === "gemini" ? "Gemini studio" : "Placeholder (not AI)"} {i + 1}
+                {/* Studio images are only ever real model output; nothing else
+                    is rendered in this grid. */}
+                Gemini studio {i + 1}
               </figcaption>
             </figure>
           ))}

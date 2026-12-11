@@ -18,11 +18,16 @@ import {
 } from "./prompts";
 
 /**
- * Provider-agnostic AI adapters.
+ * Deterministic local template + optional model providers.
  *
- * `mock` is deterministic: same input -> same output, which makes the demo path
- * reproducible and keeps every schema/guard test hermetic. Real providers are
- * added behind the same interface once keys exist; nothing upstream changes.
+ * There is no "mock provider" any more. The previous `AI_TEXT_PROVIDER="mock"`
+ * returned a locally assembled template and stamped it `provider: "mock"`, which
+ * invited exactly one mistake: presenting template text as AI output. The
+ * template still exists — it is the honest degradation path when no model is
+ * configured or the model fails — but it is now called `localListing`, it is
+ * stamped `provider: "local"`, and nothing upstream can confuse the two.
+ *
+ * Model calls live in `@/lib/gemini`, which is the only place an AI key is read.
  */
 
 export type TextGenerationResult = {
@@ -75,7 +80,14 @@ export function buildVariantBlock(facts: MerchantFacts): string {
 // Mock text provider
 // ---------------------------------------------------------------------------
 
-function mockListing(facts: MerchantFacts): GeneratedListing {
+/**
+ * Deterministic listing assembled from merchant facts ONLY.
+ *
+ * This is the documented degradation path: no model involved, no invented
+ * specifics, and callers must label the result `provider: "local"`. It exists so
+ * a merchant with no AI key still gets a reviewable draft instead of an error.
+ */
+export function localListing(facts: MerchantFacts): GeneratedListing {
   const baseTitle = (facts.titleHint ?? "Handcrafted piece").trim().slice(0, 70);
   const materialLine = facts.materials.length
     ? `Made with ${facts.materials.slice(0, 4).join(", ")}.`
@@ -130,136 +142,29 @@ function escapeHtml(s: string): string {
     .replace(/"/g, "&quot;");
 }
 
-export async function generateListing(params: {
-  facts: MerchantFacts;
-  tone?: string | null;
-}): Promise<TextGenerationResult> {
-  const provider = (process.env.AI_TEXT_PROVIDER ?? "mock").toLowerCase();
-  const factsBlock = buildMerchantFactsBlock(params.facts);
-  const variantBlock = buildVariantBlock(params.facts);
-
-  const promptRedacted = {
-    system: LISTING_SYSTEM_PROMPT,
-    user: buildListingUserPrompt({ merchantFactsBlock: factsBlock, variantBlock, tone: params.tone }),
-  };
-
-  const started = Date.now();
-
-  if (provider === "mock") {
-    const candidate = mockListing(params.facts);
-    // Mock output goes through the exact same schema gate as a real provider.
-    const parsed = GeneratedListingSchema.safeParse(candidate);
-    if (!parsed.success) {
-      throw new AiSchemaError("Mock listing failed its own schema", parsed.error.issues);
-    }
-    return {
-      listing: parsed.data,
-      provider: "mock",
-      model: "karobar-mock-v1",
-      promptVersion: LISTING_PROMPT_VERSION,
-      promptRedacted,
-      inputTokens: 0,
-      outputTokens: 0,
-      latencyMs: Date.now() - started,
-    };
-  }
-
-  if (provider === "openai" || provider === "anthropic") {
-    return callRealTextProvider(provider, params, promptRedacted, started);
-  }
-
-  throw new Error(`Unknown AI_TEXT_PROVIDER: ${provider}`);
-}
-
 /**
- * Real provider call. Kept in one place so the guard pipeline is identical to
- * the mock path: parse -> schema -> (caller runs fact guard).
+ * Model-free listing. Used when no text provider is configured and as the
+ * fallback when a provider fails. Always labelled `local`.
  */
-async function callRealTextProvider(
-  provider: "openai" | "anthropic",
-  params: { facts: MerchantFacts; tone?: string | null },
-  promptRedacted: { system: string; user: string },
-  started: number,
-): Promise<TextGenerationResult> {
-  const raw = await requestCompletion(provider, promptRedacted);
-  let json: unknown;
-  try {
-    json = JSON.parse(raw.text);
-  } catch {
-    throw new AiSchemaError("Model returned non-JSON output", []);
-  }
-  const parsed = GeneratedListingSchema.safeParse(json);
+export function buildLocalListing(params: { facts: MerchantFacts }): TextGenerationResult {
+  const started = Date.now();
+  const listing = localListing(params.facts);
+  const parsed = GeneratedListingSchema.safeParse(listing);
   if (!parsed.success) {
-    throw new AiSchemaError("Model output failed schema validation", parsed.error.issues);
+    throw new AiSchemaError("Local template failed its own schema", parsed.error.issues);
   }
   return {
     listing: parsed.data,
-    provider,
-    model: raw.model,
+    provider: "local",
+    model: "karobar-local-v1",
     promptVersion: LISTING_PROMPT_VERSION,
-    promptRedacted,
-    inputTokens: raw.inputTokens,
-    outputTokens: raw.outputTokens,
-    latencyMs: Date.now() - started,
-  };
-}
-
-async function requestCompletion(
-  provider: "openai" | "anthropic",
-  prompt: { system: string; user: string },
-): Promise<{ text: string; model: string; inputTokens: number; outputTokens: number }> {
-  if (provider === "openai") {
-    const key = process.env.OPENAI_API_KEY;
-    if (!key) throw new Error("OPENAI_API_KEY missing");
-    const model = process.env.OPENAI_TEXT_MODEL ?? "gpt-4.1-mini";
-    const res = await fetch("https://api.openai.com/v1/chat/completions", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
-      body: JSON.stringify({
-        model,
-        response_format: { type: "json_object" },
-        temperature: 0.4,
-        messages: [
-          { role: "system", content: prompt.system },
-          { role: "user", content: prompt.user },
-        ],
-      }),
-    });
-    if (!res.ok) throw new Error(`OpenAI request failed (${res.status})`);
-    const data = await res.json();
-    return {
-      text: data.choices?.[0]?.message?.content ?? "",
-      model,
-      inputTokens: data.usage?.prompt_tokens ?? 0,
-      outputTokens: data.usage?.completion_tokens ?? 0,
-    };
-  }
-
-  const key = process.env.ANTHROPIC_API_KEY;
-  if (!key) throw new Error("ANTHROPIC_API_KEY missing");
-  const model = process.env.ANTHROPIC_TEXT_MODEL ?? "claude-sonnet-4-5";
-  const res = await fetch("https://api.anthropic.com/v1/messages", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-api-key": key,
-      "anthropic-version": "2023-06-01",
+    promptRedacted: {
+      system: LISTING_SYSTEM_PROMPT,
+      user: buildListingUserPrompt({ merchantFactsBlock: buildMerchantFactsBlock(params.facts), variantBlock: buildVariantBlock(params.facts) }),
     },
-    body: JSON.stringify({
-      model,
-      max_tokens: 2000,
-      temperature: 0.4,
-      system: prompt.system,
-      messages: [{ role: "user", content: prompt.user }],
-    }),
-  });
-  if (!res.ok) throw new Error(`Anthropic request failed (${res.status})`);
-  const data = await res.json();
-  return {
-    text: data.content?.[0]?.text ?? "",
-    model,
-    inputTokens: data.usage?.input_tokens ?? 0,
-    outputTokens: data.usage?.output_tokens ?? 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    latencyMs: Date.now() - started,
   };
 }
 
@@ -272,7 +177,6 @@ export async function planStagedImages(params: {
   facts: MerchantFacts;
   kinds: Array<"generated_angle" | "generated_lifestyle" | "generated_detail">;
 }): Promise<ImagePlanResult> {
-  const provider = (process.env.AI_IMAGE_PROVIDER ?? "mock").toLowerCase();
   const factsBlock = buildMerchantFactsBlock(params.facts);
   const started = Date.now();
 
@@ -285,8 +189,9 @@ export async function planStagedImages(params: {
     }),
   };
 
-  // Both mock and (future) real providers produce a *plan*; the plan is then
-  // validated before any image is rendered.
+  // A plan is always produced deterministically from merchant facts; it is
+  // validated before any image is rendered. Rendering only happens in
+  // `previews.ts`, with Gemini, and only with a real key.
   const plan: StagedImagePlan = {
     images: params.kinds.slice(0, 4).map((kind) => ({
       kind,
@@ -312,8 +217,8 @@ export async function planStagedImages(params: {
 
   return {
     plan: parsed.data,
-    provider: provider === "mock" ? "mock" : provider,
-    model: provider === "mock" ? "karobar-mock-v1" : provider,
+    provider: "local_plan",
+    model: "karobar-local-plan-v1",
     promptVersion: STAGED_IMAGES_PROMPT_VERSION,
     promptRedacted,
     latencyMs: Date.now() - started,

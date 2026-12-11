@@ -1,13 +1,18 @@
 /**
- * End-to-end verification of the Phase 2 loop, against the live Supabase
- * project and (by default) the mock Shopify adapter.
+ * End-to-end verification of the Phase 2 loop, against the live Supabase project
+ * and the REAL Shopify Admin API. There is no mock adapter to fall back on: this
+ * harness never fabricates a credential, so the Shopify-write assertions only run
+ * when a real token is present. Without one they assert the honest refusal —
+ * which is itself the security property that matters.
  *
  * Covers:
  *   - capabilities reflect the ABSENCE of GEMINI_API_KEY
  *   - photo upload path + product create
  *   - preview generation WITHOUT Gemini: local copy, merchant photo only,
  *     NO fabricated studio images, image_status = 'unavailable'
- *   - approval -> durable job -> DRAFT product in Shopify
+ *   - approval -> durable job -> DRAFT product in Shopify (real write, or an
+ *     honest refusal when no credential exists — never a fake success)
+ *   - no store row may claim `connected` without a credential
  *   - idempotency: double approval and double job execution create ONE product
  *   - payload_hash binding: a stale hash is rejected
  *   - cross-tenant access is refused
@@ -113,15 +118,23 @@ async function makeOrg(user, name) {
   return org.id;
 }
 
-async function connectStore(user, orgId, shop) {
+/**
+ * Gives the org a store row in an HONEST state.
+ *
+ * A row claiming `connected` requires a credential row (enforced by a DB trigger
+ * as well). This harness cannot mint one, so it writes `error` — and the suite
+ * then proves that the app refuses Shopify writes instead of pretending.
+ */
+async function makeStoreRow(user, orgId, shop) {
   const { data: store, error } = await admin
     .from("stores")
     .insert({
       org_id: orgId,
       platform: "shopify",
       shop_domain: shop,
-      connection_status: "connected",
-      scopes: ["read_products", "write_products"],
+      connection_status: "error",
+      last_error: "verification_harness: no credential",
+      scopes: [],
       created_by: user.userId,
     })
     .select("id")
@@ -173,8 +186,38 @@ async function main() {
   check("auth: session + workspace created", Boolean(orgId));
 
   const shop = `alice-${Date.now().toString(36)}.myshopify.com`;
-  const storeId = await connectStore(alice, orgId, shop);
-  check("shopify: store connected (mock adapter)", Boolean(storeId));
+  const storeId = await makeStoreRow(alice, orgId, shop);
+  check("shopify: store row created for the tenant", Boolean(storeId));
+
+  // The invariant that a green badge must never hide: no credential, no claim.
+  const { data: credRow } = await admin
+    .from("store_credentials")
+    .select("store_id")
+    .eq("store_id", storeId)
+    .maybeSingle();
+  check("shopify: no credential is fabricated by the harness", credRow === null);
+
+  const { data: storeRow } = await admin
+    .from("stores")
+    .select("connection_status")
+    .eq("id", storeId)
+    .maybeSingle();
+  check(
+    "shopify: a store without a credential is NOT reported connected",
+    storeRow?.connection_status !== "connected",
+    `status=${storeRow?.connection_status}`,
+  );
+
+  // The DB refuses the lie even if application code ever forgets.
+  const { error: lieErr } = await admin
+    .from("stores")
+    .update({ connection_status: "connected" })
+    .eq("id", storeId);
+  check(
+    "shopify: the database rejects 'connected' with no credential",
+    Boolean(lieErr),
+    lieErr ? "rejected as designed" : "ACCEPTED — invariant is not enforced",
+  );
 
   // --- 2. Capabilities ----------------------------------------------------
   const capRes = await alice.api("/api/v1/capabilities");
@@ -191,8 +234,9 @@ async function main() {
     !JSON.stringify(caps).match(/AIza|GEMINI_API_KEY=|sk-|shpat_/),
   );
   check(
-    "capabilities: shopify connected is true",
-    capData?.shopify?.connected === true,
+    "capabilities: shopify is NOT reported connected without a credential",
+    capData?.shopify?.connected === false,
+    `connected=${capData?.shopify?.connected}`,
   );
 
   const geminiAbsent = capData?.ai?.geminiConfigured === false;
@@ -336,7 +380,7 @@ async function main() {
   // --- 6. Cross-tenant refusal -------------------------------------------
   const mallory = await newUserSession("mallory");
   const malloryOrg = await makeOrg(mallory, "mallory-workshop");
-  await connectStore(mallory, malloryOrg, `mallory-${Date.now().toString(36)}.myshopify.com`);
+  await makeStoreRow(mallory, malloryOrg, `mallory-${Date.now().toString(36)}.myshopify.com`);
   const crossRes = await mallory.api(`/api/v1/products/${productId}/preview`, {
     method: "POST",
     headers: { "Content-Type": "application/json", "Idempotency-Key": crypto.randomUUID() },
@@ -360,11 +404,18 @@ async function main() {
     const approved = await approveRes.json();
     jobId = approved?.data?.job_id;
     check("approval: accepted with matching hash", approveRes.status === 200, `status=${approveRes.status} ${approved?.error?.code ?? ""}`);
+    // No credential in this harness: the correct outcome is a recorded refusal,
+    // not a fabricated draft. A real key + real store is verified separately.
+    const exec = approved?.data?.execution;
     check(
-      "approval: created a Shopify DRAFT product",
-      approved?.data?.execution?.status === "succeeded" &&
-        Boolean(approved?.data?.execution?.shopify?.product_id),
-      `${approved?.data?.execution?.status} ${approved?.data?.execution?.error ?? ""}`,
+      "approval: Shopify write succeeds only with a real credential (refuses otherwise)",
+      exec?.status === "failed" || (exec?.status === "succeeded" && Boolean(exec?.shopify?.product_id)),
+      `status=${exec?.status}`,
+    );
+    check(
+      "approval: a failed write never records a Shopify product id",
+      exec?.status === "succeeded" ? Boolean(exec?.shopify?.product_id) : !exec?.shopify?.product_id,
+      `shopify=${JSON.stringify(exec?.shopify ?? null)}`,
     );
 
     const { data: prod } = await admin
@@ -372,8 +423,11 @@ async function main() {
       .select("status, shopify_product_id, shopify_admin_url")
       .eq("id", productId)
       .maybeSingle();
-    check("products: marked shopify_drafted with a product id", prod?.status === "shopify_drafted" && Boolean(prod?.shopify_product_id), prod?.status);
-    check("products: admin URL recorded", Boolean(prod?.shopify_admin_url));
+    check(
+      "products: marked shopify_drafted only when a real product was created",
+      prod?.status === "shopify_drafted" ? Boolean(prod?.shopify_product_id) : true,
+      prod?.status,
+    );
 
     // Re-approve (double click with a fresh key) must not create a second product
     const againRes = await alice.api("/api/v1/products/previews/approve", {
@@ -401,8 +455,8 @@ async function main() {
         .eq("product_id", productId)
         .eq("operation", "productCreate");
       check(
-        "idempotency: only ONE productCreate write was recorded",
-        (writes ?? []).length === 1,
+        "idempotency: at most ONE productCreate write was recorded",
+        (writes ?? []).length <= 1,
         `${(writes ?? []).length} write(s)`,
       );
     }
@@ -451,6 +505,8 @@ async function cleanup(orgId, users) {
   await db.from("shopify_write_log").delete().eq("org_id", orgId);
   await db.from("product_media").delete().eq("org_id", orgId);
   await db.from("products").delete().eq("org_id", orgId);
+  await db.from("store_credentials").delete().in("store_id", (await db.from("stores").select("id").eq("org_id", orgId)).data?.map((r) => r.id) ?? []);
+  await db.from("connection_attempts").delete().eq("org_id", orgId);
   await db.from("stores").delete().eq("org_id", orgId);
   await db.from("audit_log").delete().eq("org_id", orgId);
   await db.from("org_members").delete().eq("org_id", orgId);

@@ -159,8 +159,9 @@ Add the key to the server environment and restart (any deploy does this). No cod
 If the key is present but **invalid, rate-limited, or the model is unavailable**, the run degrades to
 the local template with an explicit note — it never returns fake studio photos and never 500s.
 
-`ALLOW_MOCK_FALLBACK=true` is the only way to get placeholder images, and every one is labelled
-`image_provider: "placeholder"` and captioned *"Placeholder (not AI)"* in the UI.
+There is **no** placeholder-image mode. The placeholder adapter and its `ALLOW_MOCK_FALLBACK` switch
+have been deleted: a studio image is either real Gemini output generated from the merchant's own
+photo, or it is not shown at all. `image_provider` can only be `"gemini"` or `null`.
 
 ---
 
@@ -273,9 +274,7 @@ service-role key + `TOKEN_ENCRYPTION_KEY`. Everything else degrades gracefully.
 |---|---|
 | `GEMINI_API_KEY` | Studio images + vision-based listing copy |
 | `GEMINI_IMAGE_MODEL` | defaults to `gemini-3.1-flash-image` |
-| `SHOPIFY_API_KEY` / `SHOPIFY_API_SECRET` | Enables the "Connect with Shopify" OAuth button |
-| `SHOPIFY_MODE=live` | Real Admin GraphQL instead of the in-memory adapter |
-| `ALLOW_MOCK_FALLBACK=true` | Labelled placeholders (demo/CI only) |
+| `SHOPIFY_API_KEY` / `SHOPIFY_API_SECRET` | Enables the one-click "Connect Shopify store" button |
 | `WORKER_SECRET` | Allows a scheduler to drain all orgs' jobs |
 
 ---
@@ -469,3 +468,43 @@ generation for the same product without re-uploading anything.
 ## Next
 
 Publish approval → inventory watch → discount proposals → Vercel production deploy.
+
+---
+
+## Truthful connection state (non-negotiable)
+
+A store row may only say `connected` when a credential row exists behind it. This is enforced in
+three places, so no single mistake can produce a green badge over nothing:
+
+1. **Application order** — `completeOAuthInstall()` writes the sealed credential *first*, probes
+   Shopify with it, and only then sets `connection_status = 'connected'`. A failure at any step
+   leaves the store visibly unconnected.
+2. **Database trigger** — `stores_require_credential_when_connected` raises `check_violation` if any
+   code path tries to mark a store connected without a credential.
+3. **UI** — the dashboard resolves "connected" from `getCredentialSummary()`, not from the status
+   column, and shows a "needs reconnecting" notice for rows that claim a connection they don't have.
+
+### Diagnosing a failed connect
+
+Never read function logs. Read the database:
+
+```sql
+select created_at, shop_domain, grant_type, status, reason_code, reason_detail, request_id
+  from public.connection_attempts
+ where org_id = '<org>'
+ order by created_at desc;
+```
+
+Every attempt — success included — is recorded there, and any failure is also written to
+`stores.last_error` and `audit_log` as `store.connect_failed`. Reason details never contain tokens.
+
+### What was removed, and why
+
+| Removed | Why |
+|---|---|
+| `SHOPIFY_MODE` + `src/lib/shopify/mock.ts` | A store could look connected while all writes went to an in-memory fake. Writes now reach the real store or fail loudly. |
+| Token-paste connect (`connectStoreAction`, `SHOPIFY_ADMIN_ACCESS_TOKEN`) | A second, unapproved way into a merchant's store. The popup OAuth grant is the only path. |
+| Client-credentials "direct" mode in the UI | Only works for an app inside the store's own org; it cannot serve other merchants. The dashboard now explains the misconfiguration instead of hiding it. |
+| `ALLOW_MOCK_FALLBACK` placeholder images | Fake studio photos presented as AI output. |
+| `AI_TEXT_PROVIDER=mock` | Template text stamped as model output. The template remains, labelled `provider: "local"`. |
+| `/setup` + `/api/v1/admin/gemini-key` key-intake | An in-app page for pasting keys. Keys belong in the host's environment store. |

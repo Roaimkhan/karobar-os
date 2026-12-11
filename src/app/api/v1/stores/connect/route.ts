@@ -3,19 +3,34 @@ import { z } from "zod";
 
 import { requireTenant, assertCanMutate } from "@/lib/tenancy";
 import { toPublicError, AppError } from "@/lib/errors";
-import { adminClient } from "@/lib/supabase/admin";
-import { withIdempotency } from "@/lib/idempotency";
-import { storeCredential } from "@/lib/shopify/credentials";
-import { getShopifyClient } from "@/lib/shopify";
+import {
+  appBaseUrl,
+  buildAuthorizeUrl,
+  createOAuthState,
+  normalizeShopDomain,
+  shopifyOAuthConfigured,
+} from "@/lib/shopify/oauth";
 
 /**
  * POST /api/v1/stores/connect
  *
- * The mobile-equivalent of connectStoreAction. Demonstrates the full mutation
- * contract: session-derived tenant, zod validation, idempotency, audit row,
- * encrypted credential at rest, and a verification probe before we claim success.
+ * The mobile equivalent of the dashboard's connect button. It does NOT accept a
+ * token — the token-paste path was removed from the product, and accepting one
+ * here would be a second, unapproved way into a merchant's store.
  *
- * Headers: Idempotency-Key (required), Cookie: sb session.
+ * Instead it starts the same authorization-code grant the popup uses:
+ *
+ *   1. tenant comes from the session (never the body),
+ *   2. the shop handle is validated to `*.myshopify.com`,
+ *   3. a single-use, 15-minute state row is written, bound to org + user + shop,
+ *   4. the client opens `authorize_url` in a system browser,
+ *   5. Shopify returns to /api/v1/shopify/callback, which binds the store to the
+ *      org recorded in the state row — never to anything the client sends.
+ *
+ * The client learns the outcome by re-reading /api/v1/capabilities (which judges
+ * `connected` on the presence of a credential, not on a status string).
+ *
+ * Headers: Cookie: sb session.
  */
 export const dynamic = "force-dynamic";
 
@@ -26,7 +41,6 @@ const Body = z.object({
     .toLowerCase()
     .transform((v) => v.replace(/^https?:\/\//, "").replace(/\/.*$/, ""))
     .refine((v) => /^[a-z0-9][a-z0-9-]*\.myshopify\.com$/.test(v), "Invalid Shopify store handle"),
-  access_token: z.string().trim().min(20).max(512).optional(),
 });
 
 export async function POST(req: Request) {
@@ -36,125 +50,62 @@ export async function POST(req: Request) {
     const tenant = await requireTenant();
     assertCanMutate(tenant);
 
+    if (!shopifyOAuthConfigured()) {
+      throw new AppError(
+        "shopify_oauth_not_configured",
+        503,
+        "Shopify is not configured on this deployment.",
+      );
+    }
+
     const raw = await req.json().catch(() => null);
     const parsed = Body.safeParse(raw);
     if (!parsed.success) {
       throw new AppError("invalid_body", 422, parsed.error.issues[0]?.message ?? "Invalid request body");
     }
 
-    const idempotencyKey = req.headers.get("idempotency-key");
-    const mode = (process.env.SHOPIFY_MODE ?? "mock").toLowerCase();
-    if (mode === "live" && !parsed.data.access_token) {
-      throw new AppError("token_required", 422, "access_token is required in live mode");
+    const shopDomain = normalizeShopDomain(parsed.data.shop_domain);
+    if (!shopDomain) {
+      throw new AppError("invalid_shop", 422, "Enter your store address, e.g. my-shop.myshopify.com");
     }
 
-    const outcome = await withIdempotency({
-      key: idempotencyKey,
+    const base = appBaseUrl(
+      req.url,
+      req.headers.get("x-forwarded-host"),
+      req.headers.get("x-forwarded-proto"),
+      req.headers.get("host"),
+    );
+
+    const state = await createOAuthState({
       orgId: tenant.orgId,
       userId: tenant.userId,
-      endpoint: "POST /api/v1/stores/connect",
-      payload: { shop_domain: parsed.data.shop_domain }, // token excluded from the hash
-      execute: async () => {
-        const db = adminClient();
-
-        const { data: claimedElsewhere } = await db
-          .from("stores")
-          .select("id, org_id")
-          .eq("platform", "shopify")
-          .eq("shop_domain", parsed.data.shop_domain)
-          .maybeSingle();
-
-        if (claimedElsewhere && claimedElsewhere.org_id !== tenant.orgId) {
-          throw new AppError("store_claimed", 409, "This store is already connected to another workspace");
-        }
-
-        const { data: store, error } = await db
-          .from("stores")
-          .upsert(
-            {
-              org_id: tenant.orgId,
-              platform: "shopify",
-              shop_domain: parsed.data.shop_domain,
-              connection_status: "connected",
-              scopes: ["read_products", "write_products", "read_inventory", "write_inventory"],
-              created_by: tenant.userId,
-            },
-            { onConflict: "org_id,shop_domain" },
-          )
-          .select("id, shop_domain")
-          .single();
-
-        if (error || !store) throw new AppError("store_save_failed", 500, "Could not save the store connection");
-
-        if (mode === "live" && parsed.data.access_token) {
-          await storeCredential({
-            storeId: store.id,
-            accessToken: parsed.data.access_token,
-            authMode: "custom_token",
-            scopes: ["read_products", "write_products", "read_inventory", "write_inventory"],
-          });
-        }
-
-        // Verify before reporting success — never store a token we haven't probed.
-        const client = await getShopifyClient({
-          storeId: store.id,
-          orgId: tenant.orgId,
-          shopDomain: store.shop_domain,
-        });
-
-        try {
-          const shop = await client.getShop();
-          await db
-            .from("stores")
-            .update({
-              shop_name: shop.name,
-              shop_currency: shop.currencyCode,
-              last_verified_at: new Date().toISOString(),
-              connection_status: "connected",
-              last_error: null,
-            })
-            .eq("id", store.id)
-            .eq("org_id", tenant.orgId);
-
-          await db.from("audit_log").insert({
-            org_id: tenant.orgId,
-            actor_type: "user",
-            actor_id: tenant.userId,
-            action: "store.connected",
-            entity_type: "store",
-            entity_id: store.id,
-            after: { shop_domain: store.shop_domain, shop_name: shop.name, mode },
-            metadata: { request_id: requestId },
-          });
-
-          const body = {
-            data: { store_id: store.id, shop_domain: store.shop_domain, shop_name: shop.name, verified: true },
-            request_id: requestId,
-          };
-          return { status: 201, body, value: body };
-        } catch (probeErr) {
-          await db
-            .from("stores")
-            .update({ connection_status: "invalid_token", last_error: "verification_failed" })
-            .eq("id", store.id)
-            .eq("org_id", tenant.orgId);
-
-          throw new AppError(
-            "store_verification_failed",
-            424,
-            "We could not reach that store with these credentials. Check the token and scopes.",
-          );
-        }
-      },
+      shopDomain,
+      returnTo: "/dashboard",
     });
 
-    if (outcome.replayed) {
-      return NextResponse.json(outcome.body, {
-        status: outcome.status,
-        headers: { "Idempotent-Replay": "true", "X-Request-Id": requestId },
-      });
-    }
-    return NextResponse.json(outcome.result, { status: 201, headers: { "X-Request-Id": requestId } });
+    const authorizeUrl = buildAuthorizeUrl({
+      shopDomain,
+      state,
+      redirectUri: `${base}/api/v1/shopify/callback`,
+    });
+
+    return NextResponse.json(
+      {
+        data: {
+          shop_domain: shopDomain,
+          authorize_url: authorizeUrl,
+          redirect_uri: `${base}/api/v1/shopify/callback`,
+          // The state row expires in 15 minutes; the client should not retry a
+          // stale URL, it should call this endpoint again.
+          state_expires_in_seconds: 900,
+          // Nothing is connected until Shopify redirects back and the callback
+          // succeeds. Saying so prevents a client from showing a green tick here.
+          status: "pending_merchant_approval",
+        },
+        request_id: requestId,
+      },
+      { status: 201, headers: { "Cache-Control": "no-store", "X-Request-Id": requestId } },
+    );
   } catch (err) {
     const { status, body } = toPublicError(err, requestId);
     return NextResponse.json(body, { status });

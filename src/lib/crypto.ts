@@ -11,7 +11,11 @@ import {
 /**
  * AES-256-GCM envelope for Shopify access tokens.
  *
- * - Key comes from SHOPIFY_TOKEN_ENC_KEY (base64, 32 bytes), server-only.
+ * - The key comes from TOKEN_ENCRYPTION_KEY, falling back to the legacy alias
+ *   SHOPIFY_TOKEN_ENC_KEY. Both are accepted because production sets the former
+ *   while the module originally read only the latter — a mismatch that turned
+ *   every credential write into an opaque 500. One helper, used by both the
+ *   sealer and the health probe, so they can never disagree.
  * - IV is random per token; the auth tag is stored alongside.
  * - key_version allows rotation without a re-encrypt migration of every row.
  *
@@ -22,14 +26,40 @@ import {
 const ALGO = "aes-256-gcm";
 const KEY_VERSION = 1;
 
-function loadKey(): Buffer {
-  const raw = process.env.SHOPIFY_TOKEN_ENC_KEY;
-  if (!raw) throw new Error("SHOPIFY_TOKEN_ENC_KEY is not set");
-  const key = Buffer.from(raw, "base64");
-  if (key.length !== 32) {
-    throw new Error("SHOPIFY_TOKEN_ENC_KEY must decode to exactly 32 bytes");
+export const TOKEN_KEY_ENV_NAMES = ["TOKEN_ENCRYPTION_KEY", "SHOPIFY_TOKEN_ENC_KEY"] as const;
+
+/**
+ * Presence-only check for health/capability routes.
+ *
+ * Reports the *name* that resolved, never the value: operators otherwise cannot
+ * tell "unset" from "set but malformed", which is the difference between adding
+ * a variable and replacing one.
+ */
+export function tokenEncryptionKeyStatus():
+  | { ok: true; source: (typeof TOKEN_KEY_ENV_NAMES)[number] }
+  | { ok: false; problem: "missing" | "malformed"; source: (typeof TOKEN_KEY_ENV_NAMES)[number] | null } {
+  for (const name of TOKEN_KEY_ENV_NAMES) {
+    const raw = process.env[name];
+    if (!raw) continue;
+    const key = Buffer.from(raw, "base64");
+    return key.length === 32 ? { ok: true, source: name } : { ok: false, problem: "malformed", source: name };
   }
-  return key;
+  return { ok: false, problem: "missing", source: null };
+}
+
+export function loadKey(): Buffer {
+  const status = tokenEncryptionKeyStatus();
+  if (!status.ok) {
+    // The message names the variable so an operator can act on it, and says
+    // nothing about the value.
+    throw new Error(
+      status.problem === "missing"
+        ? `No token encryption key set. Set ${TOKEN_KEY_ENV_NAMES[0]} to 32 random bytes, base64-encoded.`
+        : `${status.source} is not a 32-byte base64 value; it must decode to exactly 32 bytes.`,
+    );
+  }
+  const raw = process.env[status.source] as string;
+  return Buffer.from(raw, "base64");
 }
 
 export type SealedSecret = {

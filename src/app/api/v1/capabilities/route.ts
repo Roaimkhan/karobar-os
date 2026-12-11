@@ -28,9 +28,6 @@ export async function GET(req: Request) {
       store_id: new URL(req.url).searchParams.get("store_id") ?? undefined,
     });
 
-    const shopifyMode = (process.env.SHOPIFY_MODE ?? "mock").toLowerCase();
-    const allowMockFallback = (process.env.ALLOW_MOCK_FALLBACK ?? "false").toLowerCase() === "true";
-
     // Store context (optional — capabilities still answer before connecting).
     let store: {
       id: string;
@@ -72,11 +69,12 @@ export async function GET(req: Request) {
       {
         data: {
           shopify: {
-            mode: shopifyMode,
+            // One adapter, one grant. `connected` is only true when a credential
+            // actually exists behind the row — never from the status column alone.
             oauth_configured: shopifyOAuthConfigured(),
-            custom_app_token_supported: true,
-            configured: shopifyMode === "live" ? shopifyOAuthConfigured() || Boolean(store) : true,
-            connected: Boolean(store && store.connection_status === "connected"),
+            configured: shopifyOAuthConfigured(),
+            connected: Boolean(store && store.connection_status === "connected" && store.auth_mode),
+            needs_reconnect: Boolean(store && (!store.auth_mode || store.connection_status !== "connected")),
             store,
           },
           ai: {
@@ -86,8 +84,9 @@ export async function GET(req: Request) {
             listing_copy_provider: geminiConfigured() ? "gemini" : "local_template",
             image_model: geminiConfigured() ? GEMINI_IMAGE_MODEL : null,
             text_model: geminiConfigured() ? GEMINI_TEXT_MODEL : null,
-            // Never silently substitute fake studio photos for real ones.
-            allow_mock_fallback: allowMockFallback,
+            // Never silently substitute fake studio photos for real ones: the
+            // placeholder adapter is gone, not merely disabled.
+            studio_images_require_key: true,
           },
           work: { pending_previews: pendingPreviews ?? 0 },
         },

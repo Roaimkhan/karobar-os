@@ -8,49 +8,55 @@ import { normalizeShopDomain } from "./hmac";
  * Deliberately contains NO secrets: only whether OAuth is wired up, and which
  * store handle (if any) should be pre-filled to make the button one-click.
  *
- * SHOPIFY_DEFAULT_SHOP is a convenience for demos and single-store deployments.
- * It is NOT a tenancy decision — the shop a token is minted for always comes
- * from the OAuth state row, and the store is always bound to the authenticated
- * user's org. Pre-filling a handle only saves typing.
+ * There is exactly ONE connection path: the authorization-code grant behind the
+ * popup. There is no mock mode, no token-paste form, and no fallback adapter
+ * selected by an environment variable — all of those were removed, because every
+ * one of them could produce a store row that looked connected while no real
+ * Shopify credential existed behind it.
+ *
+ * `SHOPIFY_GRANT` is still read, but only to explain a misconfiguration: a
+ * deployment that says `client_credentials` is running with a store-org app, and
+ * the popup cannot work there. Saying so is better than silently doing nothing.
  */
+
 export function shopifyDefaultShop(): string | null {
   const raw = (process.env.SHOPIFY_DEFAULT_SHOP ?? "").trim();
   if (!raw) return null;
   return normalizeShopDomain(raw);
 }
 
-export type ConnectMode = "popup" | "direct" | "none";
+/** True when this deployment is (wrongly, for the popup path) set up for a store-org app. */
+export function misconfiguredClientCredentialsGrant(): boolean {
+  const grant = (process.env.SHOPIFY_GRANT ?? "").trim().toLowerCase();
+  return grant === "client_credentials" || grant === "direct";
+}
 
-/**
- * How this deployment connects a store.
- *
- *  - `popup`  — a Partner-org app with authorization code grant: the one-click
- *               window flow. The product path for many merchants.
- *  - `direct` — the app lives in the store's own organization, so there is no
- *               authorize URL to open. Shopify issues a ~24h token via the client
- *               credentials grant instead. Both grants use the same client id +
- *               secret, which is why this has to be chosen explicitly rather than
- *               inferred.
- *  - `none`   — no credentials configured on the deployment.
- */
 export function shopifyConnectConfig(): {
-  mode: ConnectMode;
   oauthReady: boolean;
   defaultShop: string | null;
+  /** Human-readable explanation when the deployment cannot connect, else null. */
+  blockedReason: string | null;
 } {
-  const configured = Boolean(
-    process.env.SHOPIFY_API_KEY?.trim() && process.env.SHOPIFY_API_SECRET?.trim(),
-  );
-  if (!configured) return { mode: "none", oauthReady: false, defaultShop: null };
+  const hasKey = Boolean(process.env.SHOPIFY_API_KEY?.trim());
+  const hasSecret = Boolean(process.env.SHOPIFY_API_SECRET?.trim());
 
-  const explicit = (process.env.SHOPIFY_GRANT ?? "").trim().toLowerCase();
-  let mode: ConnectMode;
-  if (explicit === "client_credentials" || explicit === "direct") mode = "direct";
-  else if (explicit === "authorization_code" || explicit === "popup") mode = "popup";
-  // Default deliberately stays the popup: it is the only path that can serve more
-  // than one merchant, and silently downgrading a product deployment would be worse
-  // than requiring one explicit env var for a single-store demo.
-  else mode = "popup";
+  if (!hasKey || !hasSecret) {
+    return {
+      oauthReady: false,
+      defaultShop: shopifyDefaultShop(),
+      blockedReason:
+        "SHOPIFY_API_KEY and SHOPIFY_API_SECRET are not set on this deployment, so Shopify cannot be connected.",
+    };
+  }
 
-  return { mode, oauthReady: true, defaultShop: shopifyDefaultShop() };
+  if (misconfiguredClientCredentialsGrant()) {
+    return {
+      oauthReady: false,
+      defaultShop: shopifyDefaultShop(),
+      blockedReason:
+        "SHOPIFY_GRANT=client_credentials is set. That grant only works for an app inside the store's own organization and cannot open the approval window. Remove SHOPIFY_GRANT to use the one-click connection.",
+    };
+  }
+
+  return { oauthReady: true, defaultShop: shopifyDefaultShop(), blockedReason: null };
 }

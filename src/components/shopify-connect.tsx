@@ -28,10 +28,13 @@ type Status = "idle" | "opening" | "waiting" | "connected" | "cancelled" | "erro
 export function ShopifyConnect({
   oauthReady,
   defaultShop,
+  blockedReason,
   hasStore,
 }: {
   oauthReady: boolean;
   defaultShop: string | null;
+  /** Why this deployment cannot connect, if it cannot. */
+  blockedReason?: string | null;
   hasStore: boolean;
 }) {
   const router = useRouter();
@@ -207,8 +210,8 @@ export function ShopifyConnect({
       <div className="err" style={{ marginTop: 10 }}>
         <strong>Shopify connection isn&apos;t configured on this deployment.</strong>
         <p style={{ margin: "6px 0 0" }}>
-          Add <code>SHOPIFY_API_KEY</code> and <code>SHOPIFY_API_SECRET</code> from your
-          Shopify Partner app, then redeploy. Nothing else is required.
+          {blockedReason ??
+            "Add SHOPIFY_API_KEY and SHOPIFY_API_SECRET from your Shopify Partner app, then redeploy. Nothing else is required."}
         </p>
       </div>
     );

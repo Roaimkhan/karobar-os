@@ -4,8 +4,9 @@ import "server-only";
  * Shopify Admin API surface we depend on — expressed as a narrow interface so
  * the rest of the app never touches HTTP, tokens, or GraphQL directly.
  *
- * Two implementations: `mock` (in-memory, no network) and `live` (Admin GraphQL).
- * Swapping them is a config change (SHOPIFY_MODE), never a code change.
+ * ONE implementation: the live Admin GraphQL adapter. There is no in-memory
+ * substitute — a write either reaches the merchant's real store or it fails
+ * loudly. See `index.ts` for why the fake adapter was deleted.
  *
  * SECURITY: implementations receive an already-decrypted token from a
  * server-only credential resolver. The token must never appear in an error

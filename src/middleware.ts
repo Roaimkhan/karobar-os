@@ -42,10 +42,6 @@ export async function middleware(request: NextRequest) {
     // Public auth capabilities for the login screen + mobile client. Static
     // flags only — it performs no database or session lookup.
     path === "/api/v1/auth/config" ||
-    // Local, token-gated key intake. The route enforces its own token, refuses
-    // to run on Vercel/Lambda, and is disabled unless GEMINI_KEY_INTAKE=1.
-    path === "/setup" ||
-    path === "/api/v1/admin/gemini-key" ||
     // The popup's terminal page. It must always render: it is what messages the
     // opener and closes the window. If it were gated, a lapsed session would leave
     // a login page in the popup and the dashboard waiting forever.

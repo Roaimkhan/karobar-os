@@ -95,7 +95,13 @@ if (!membership) {
   console.log("added demo user as owner of its own workspace");
 }
 
-// --- 3. A connected store so the demo path is not empty --------------------
+// --- 3. The store row, in an HONEST state ----------------------------------
+//
+// This script cannot mint a Shopify credential (only the OAuth callback can), so
+// it must NOT write `connection_status: "connected"`. Doing that is what created
+// the "green badge over nothing" bug. When no credential exists the row is left
+// as `error` with an explicit reason, and the merchant connects for real through
+// the dashboard button — which is the demo moment anyway.
 const { data: store } = await admin
   .from("stores")
   .select("id")
@@ -104,21 +110,19 @@ const { data: store } = await admin
   .maybeSingle();
 
 if (!store) {
-  const { error } = await admin.from("stores").insert({
-    org_id: org!.id,
-    platform: "shopify",
-    shop_domain: SHOP,
-    shop_name: ORG_NAME,
-    shop_currency: "PKR",
-    connection_status: "connected",
-    scopes: ["read_products", "write_products", "read_inventory", "write_inventory", "read_orders"],
-    created_by: user.id,
-    last_verified_at: new Date().toISOString(),
-  });
-  if (error) throw new Error(`store: ${error.message}`);
-  console.log(`connected ${SHOP} (mock adapter)`);
+  console.log(`no store row for ${SHOP}; connect it from the dashboard`);
 } else {
-  console.log(`${SHOP} already connected`);
+  const { data: cred } = await admin
+    .from("store_credentials")
+    .select("store_id, auth_mode")
+    .eq("store_id", store.id)
+    .maybeSingle();
+
+  if (!cred) {
+    console.log(`${SHOP} exists but has NO Shopify credential — leaving it unconnected, honestly`);
+  } else {
+    console.log(`${SHOP} has a ${cred.auth_mode} credential`);
+  }
 }
 
 console.log("\n=== add these to .env.local (server-only) ===");

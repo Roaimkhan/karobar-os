@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { requireTenant } from "@/lib/tenancy";
 import { createClient } from "@/lib/supabase/server";
-import { createOrgAction, connectStoreAction, disconnectStoreAction } from "@/app/actions";
+import { createOrgAction, disconnectStoreAction } from "@/app/actions";
 import { FlashForm } from "@/components/flash-form";
 import { AppError } from "@/lib/errors";
 import { geminiConfigured, GEMINI_IMAGE_MODEL } from "@/lib/gemini";
@@ -46,15 +46,29 @@ export default async function DashboardPage() {
       .eq("status", "pending"),
   ]);
 
-  // Only a genuinely connected store counts. A revoked row must NOT keep the
-  // "Disconnect store" UI on screen — it has to offer Connect again, otherwise a
-  // merchant who disconnects can never reconnect.
-  const store = (stores ?? []).find((s) => s.connection_status === "connected") ?? null;
-  const connectedCount = (stores ?? []).filter((s) => s.connection_status === "connected").length;
-  const shopifyMode = (process.env.SHOPIFY_MODE ?? "mock").toLowerCase();
+  // A row saying "connected" is not a connection — a credential behind it is.
+  // The previous version trusted the status column alone, which is how a store
+  // holding no token displayed a green badge. Judge on the credential, always.
+  const rows = stores ?? [];
+  const candidates = rows.filter((s) => s.connection_status === "connected");
+  const credentials = await Promise.all(
+    candidates.map(async (s) => ({ store: s, cred: await getCredentialSummary(s.id).catch(() => null) })),
+  );
+  const live = credentials.find((c) => c.cred !== null) ?? null;
+  const store = live?.store ?? null;
+  const cred = live?.cred ?? null;
+
+  // Rows that claim a connection but have nothing behind it. Shown explicitly
+  // rather than hidden, so the merchant knows to reconnect instead of guessing.
+  const brokenRows = rows.filter(
+    (s) => s.connection_status !== "connected" || (credentials.find((c) => c.store.id === s.id)?.cred ?? null) === null,
+  );
+  const connectedCount = live ? 1 : 0;
   const aiReady = geminiConfigured();
-  const { mode: connectMode, oauthReady, defaultShop } = shopifyConnectConfig();
-  const cred = store ? await getCredentialSummary(store.id) : null;
+  const { oauthReady, defaultShop, blockedReason } = shopifyConnectConfig();
+  const needsReviewCount = (products ?? []).filter(
+    (p) => p.status === "needs_review" || p.status === "intake",
+  ).length;
 
   return (
     <>
@@ -129,7 +143,10 @@ export default async function DashboardPage() {
       <div className="grid grid-3">
         <Stat label="Connected stores" value={String(connectedCount)} />
         <Stat label="Products in pipeline" value={String(products?.length ?? 0)} />
-        <Stat label="Awaiting your approval" value={String(pendingApprovals?.length ?? 0)} />
+        <Stat
+          label="Awaiting your approval"
+          value={String((pendingApprovals?.length ?? 0) + needsReviewCount)}
+        />
       </div>
 
       <div className="card" style={{ marginTop: 6 }}>
@@ -153,12 +170,13 @@ export default async function DashboardPage() {
                   </td>
                 </tr>
                 <tr>
-                  <td className="muted">Adapter mode</td>
+                  <td className="muted">Last verified</td>
                   <td>
-                    <span className={`badge ${shopifyMode === "live" ? "ok" : "warn"}`}>{shopifyMode}</span>
-                    {shopifyMode === "mock" ? (
-                      <span className="muted small"> — writes go to an in-memory Shopify, no live store touched</span>
-                    ) : null}
+                    {store.last_verified_at ? (
+                      <span className="small">Shopify answered at {new Date(store.last_verified_at).toLocaleString()}</span>
+                    ) : (
+                      <span className="badge warn">never verified</span>
+                    )}
                   </td>
                 </tr>
                 <tr>
@@ -203,50 +221,28 @@ export default async function DashboardPage() {
           </>
         ) : (
           <>
-            {connectMode === "direct" ? (
-              <>
-                <p className="muted">
-                  Connect the store these agents should operate. Enter its{" "}
-                  <code>.myshopify.com</code> address; we verify access with Shopify straight away
-                  and report exactly what was granted.
+            <p className="muted">
+              Connect the store these agents should operate. One click — Shopify opens in a
+              small window, you approve, and it closes itself. Your workspace stays exactly
+              where it is.
+            </p>
+            <ShopifyConnect
+              oauthReady={oauthReady}
+              defaultShop={defaultShop}
+              blockedReason={blockedReason}
+              hasStore={false}
+            />
+            {brokenRows.length ? (
+              <div className="err" style={{ marginTop: 14 }}>
+                <strong>
+                  {brokenRows.length === 1 ? "One store needs reconnecting" : `${brokenRows.length} stores need reconnecting`}
+                </strong>
+                <p style={{ margin: "6px 0 0" }}>
+                  {brokenRows.map((b) => b.shop_domain).join(", ")} — the last connection did not finish, so
+                  no Shopify access was saved. Connect again below.
                 </p>
-                <FlashForm
-                  action={connectStoreAction}
-                  submitLabel="Connect store"
-                  pendingLabel="Checking with Shopify…"
-                >
-                  <div style={{ marginBottom: 12 }}>
-                    <label htmlFor="shopDomain">Store address</label>
-                    <input
-                      id="shopDomain"
-                      name="shopDomain"
-                      placeholder="your-shop.myshopify.com"
-                      defaultValue={defaultShop ?? ""}
-                      autoComplete="off"
-                      spellCheck={false}
-                      style={{ marginBottom: 4 }}
-                    />
-                    <p className="muted small" style={{ marginTop: 0 }}>
-                      The <code>.myshopify.com</code> address. The Shopify app must belong to the
-                      same organization as this store.
-                    </p>
-                  </div>
-                </FlashForm>
-              </>
-            ) : (
-              <>
-                <p className="muted">
-                  Connect the store these agents should operate. One click — Shopify opens in a
-                  small window, you approve, and it closes itself. Your workspace stays exactly
-                  where it is.
-                </p>
-                <ShopifyConnect
-                  oauthReady={oauthReady}
-                  defaultShop={defaultShop}
-                  hasStore={false}
-                />
-              </>
-            )}
+              </div>
+            ) : null}
           </>
         )}
       </div>
