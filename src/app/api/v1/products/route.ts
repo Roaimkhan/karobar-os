@@ -162,11 +162,21 @@ export async function POST(req: Request) {
   }
 }
 
-export async function GET() {
+/**
+ * GET /api/v1/products?resume=1
+ *
+ * `resume=1` returns the newest product together with its latest preview and
+ * freshly signed image URLs. The agent surface calls this on mount so a merchant
+ * who opened the dashboard and came back finds the listing and studio images
+ * still there — regenerating them costs image credits.
+ */
+export async function GET(req: Request) {
   const requestId = crypto.randomUUID();
   try {
     const tenant = await requireTenant();
     const db = adminClient();
+    const resume = new URL(req.url).searchParams.get("resume") === "1";
+
     const { data, error } = await db
       .from("products")
       .select("id, title_hint, category, status, shopify_product_id, shopify_admin_url, created_at")
@@ -175,7 +185,32 @@ export async function GET() {
       .limit(50);
 
     if (error) throw new AppError("list_failed", 500, "Could not list products");
-    return NextResponse.json({ data: data ?? [], request_id: requestId });
+    if (!resume) return NextResponse.json({ data: data ?? [], request_id: requestId });
+
+    const latest = (data ?? [])[0];
+    if (!latest) return NextResponse.json({ data: { product: null }, request_id: requestId });
+
+    const { data: preview } = await db
+      .from("product_previews")
+      .select("staged_image_paths, image_status, listing")
+      .eq("product_id", latest.id)
+      .eq("org_id", tenant.orgId)
+      .order("revision_number", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    // Bucket is private: re-sign on every load instead of trusting stored URLs.
+    const paths = (preview?.staged_image_paths as string[] | null) ?? [];
+    let imageUrls: string[] = [];
+    if (paths.length) {
+      const { signPaths } = await import("@/lib/previews");
+      imageUrls = await signPaths(paths);
+    }
+
+    return NextResponse.json(
+      { data: { product: latest, image_urls: imageUrls, listing: preview?.listing ?? null }, request_id: requestId },
+      { headers: { "cache-control": "no-store" } },
+    );
   } catch (err) {
     const { status, body } = toPublicError(err, requestId);
     return NextResponse.json(body, { status });

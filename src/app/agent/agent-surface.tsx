@@ -358,6 +358,8 @@ export default function AgentSurface({
   // Same mechanics as the dashboard card: window.open must happen synchronously
   // inside the click, then the popup is navigated to the OAuth install route.
   const [storeMenuOpen, setStoreMenuOpen] = useState(false);
+  /** Set when a publish came back "reconnect": show the address form, not Disconnect. */
+  const [forceConnectForm, setForceConnectForm] = useState(false);
   const [shopHandle, setShopHandle] = useState(defaultShop ?? '');
   const [storeBusy, setStoreBusy] = useState<'idle' | 'connecting' | 'disconnecting'>('idle');
   const [storeMessage, setStoreMessage] = useState<string | null>(null);
@@ -447,6 +449,45 @@ export default function AgentSurface({
       setStoreBusy('idle');
     }
   };
+
+  // --- Resume the last run -------------------------------------------------
+  // Generation costs real image credits, so leaving the page must never lose the
+  // listing or the studio shots. On mount we re-read the newest product, re-sign
+  // its images and put the card back exactly as it was.
+  const [resuming, setResuming] = useState(true);
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch('/api/v1/products?resume=1', { cache: 'no-store' });
+        if (!res.ok) return;
+        const json = await res.json();
+        const product = json?.data?.product;
+        const urls: string[] = Array.isArray(json?.data?.image_urls) ? json.data.image_urls : [];
+        if (cancelled || !product?.id || urls.length === 0) return;
+
+        setCreatedProductId(String(product.id));
+        setStudioImages(urls);
+        setActiveImage(0);
+        if (product.shopify_admin_url) setShopifyAdminUrl(String(product.shopify_admin_url));
+        const listing = json?.data?.listing ?? {};
+        setDraft((prev) => ({
+          ...prev,
+          title: listing.title ?? product.title_hint ?? prev.title,
+          description: listing.description ?? prev.description,
+          price: typeof listing.price === 'number' ? listing.price : prev.price,
+        }));
+        setRunEvents([{ message: 'Restored your last listing and studio images.', tone: 'ok' }]);
+      } catch {
+        /* nothing saved yet — a fresh surface is correct */
+      } finally {
+        if (!cancelled) setResuming(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const [activeMode, setActiveMode] = useState('voice'); // 'voice' | 'chat' | 'task'
   const [selectedChannel, setSelectedChannel] = useState('both'); // 'both' | 'shopify' | 'instagram'
@@ -641,7 +682,17 @@ export default function AgentSurface({
             setStudioImages(event.data.image_urls as string[]);
             setActiveImage(0);
           }
-          if (event.data?.product_id) setCreatedProductId(String(event.data.product_id));
+          if (event.data?.product_id) {
+            const id = String(event.data.product_id);
+            setCreatedProductId(id);
+            // Remembered immediately: a merchant who opens the dashboard mid-run and
+            // comes back must not have to regenerate anything.
+            try {
+              window.localStorage.setItem('karobar:lastProductId', id);
+            } catch {
+              /* private mode */
+            }
+          }
           if (event.data?.admin_url) setShopifyAdminUrl(String(event.data.admin_url));
           if (event.event === 'error') setTurnError(event.message);
         }
@@ -1289,7 +1340,7 @@ export default function AgentSurface({
 
           {storeMenuOpen && (
             <div className="absolute right-0 top-[46px] z-50 w-[268px] rounded-2xl border border-white/12 bg-[#12141f]/97 backdrop-blur-xl p-3 shadow-[0_20px_50px_rgba(0,0,0,0.6)]">
-              {storeConnected || storeNeedsRenewal ? (
+              {(storeConnected || storeNeedsRenewal) && !forceConnectForm ? (
                 <>
                   <p className="text-[11.5px] leading-relaxed text-slate-300">
                     {storeNeedsRenewal
@@ -1299,7 +1350,7 @@ export default function AgentSurface({
                   <div className="mt-2.5 flex gap-2">
                     <button
                       type="button"
-                      onClick={() => { setStoreMenuOpen(false); setShopHandle(defaultShop ?? shopHandle); }}
+                      onClick={() => { setForceConnectForm(true); setShopHandle(defaultShop ?? shopHandle); }}
                       className="flex-1 rounded-full border border-white/12 bg-white/[0.05] hover:bg-white/[0.1] px-3 py-1.5 text-[11.5px] font-semibold text-slate-200 cursor-pointer"
                     >
                       Reconnect
@@ -1481,12 +1532,9 @@ export default function AgentSurface({
 
               {/* Center Corner-Anchored Selection Box with URDU Brand Name ("کاروبار فلو") */}
               <div className="relative inline-block">
-                <div className="relative border border-[#f472b6]/80 bg-[#f472b6]/[0.06] px-5 sm:px-8 py-1.5 sm:py-2 -rotate-2 shadow-[0_10px_30px_rgba(244,114,182,0.16)]">
-                  {/* 4 Corner Selection Handles */}
-                  <span className="w-2 h-2 bg-white border border-[#f472b6] absolute -top-1 -left-1" />
-                  <span className="w-2 h-2 bg-white border border-[#f472b6] absolute -top-1 -right-1" />
-                  <span className="w-2 h-2 bg-white border border-[#f472b6] absolute -bottom-1 -left-1" />
-                  <span className="w-2 h-2 bg-white border border-[#f472b6] absolute -bottom-1 -right-1" />
+                {/* No frame or crop handles: the brand reads as a wordmark, not a
+                    selected layer. */}
+                <div className="relative px-5 sm:px-8 py-1.5 sm:py-2">
 
                   <span
                     dir="rtl"
@@ -1689,7 +1737,10 @@ export default function AgentSurface({
                         void uploadToShopify(typeof idx === 'number' ? idx : activeImage);
                       }}
                       onReconnectShopify={() => {
-                        window.location.href = '/dashboard';
+                        setForceConnectForm(true);
+                        setStoreMenuOpen(true);
+                        setUploadError(null);
+                        window.scrollTo({ top: 0, behavior: 'smooth' });
                       }}
                     />
                   </div>
