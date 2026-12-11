@@ -170,21 +170,21 @@ function describeShotFailure(failures: Array<PromiseRejectedResult>): string {
 const STUDIO_SHOTS = [
   {
     kind: "generated_angle" as const,
-    label: "Front angle",
+    label: "Plain studio",
     direction:
-      "Minimalist commercial product photograph. The product alone and centred on a seamless plain off-white background. Three-quarter front angle, soft diffused studio lighting, one gentle contact shadow, no props, no text, no pattern, no gradient decoration. Clean catalogue aesthetic with generous empty space and the item fully in frame.",
+      "Clean plain studio backdrop, completely uncluttered: a seamless neutral off-white sweep with no props, no text, no pattern and no decorative gradient. The product alone and centred, straight-on with a slight three-quarter turn so the silhouette and main colours stand out, lit by soft diffused studio light with one gentle contact shadow and generous empty space around it. Primary catalogue clarity.",
   },
   {
     kind: "generated_lifestyle" as const,
-    label: "Plain surface",
+    label: "Lifestyle",
     direction:
-      "Minimalist product photograph of the item alone on a plain neutral surface against a soft neutral backdrop, lit by soft daylight. Uncluttered composition, plenty of empty space, no props, no labels, no text, no background pattern. The product is the only hero in frame.",
+      "Place the item in a natural, believable setting that suits what it actually is — for example resting on a warm wooden shelf or table, on a woven mat, in an everyday room corner, or in the kind of place a buyer would really use it. Soft natural daylight, shallow depth of field, restrained background so scale and real-world use read instantly. Absolutely no people's faces, no text, no logos, no clutter competing with the product.",
   },
   {
     kind: "generated_detail" as const,
     label: "Close-up",
     direction:
-      "Minimalist macro detail of the product surface on a plain neutral background. Soft even lighting, no raking highlights, no text, no labels, no pattern. Quiet, clean composition that shows texture and craft with the product filling the frame.",
+      "A tighter, crisp close-up on the product's surface so a buyer can inspect craftsmanship: texture, stitching, glaze, print, weave or finish filling the frame, sharp focus and clean specular detail, soft even light with no raking highlights. Shallow background blur, no text, no labels, no pattern.",
   },
 ];
 
