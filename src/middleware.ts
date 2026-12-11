@@ -46,12 +46,26 @@ export async function middleware(request: NextRequest) {
     // to run on Vercel/Lambda, and is disabled unless GEMINI_KEY_INTAKE=1.
     path === "/setup" ||
     path === "/api/v1/admin/gemini-key" ||
+    // The popup's terminal page. It must always render: it is what messages the
+    // opener and closes the window. If it were gated, a lapsed session would leave
+    // a login page in the popup and the dashboard waiting forever.
+    path === "/shopify/complete" ||
     // Shopify redirects the merchant's browser here with a signed query string.
     // The handler verifies HMAC + single-use state + session itself and redirects
     // with a short error code, so middleware must not intercept it with JSON.
     path === "/api/v1/shopify/callback";
 
   if (!user && !isPublic) {
+    // The connect popup is a navigation target, not an API client. A JSON 401
+    // renders as raw text in the window and never tells the opener to stop
+    // waiting, so send it to the terminal page, which reports and closes.
+    if (path === "/api/v1/shopify/install" && request.nextUrl.searchParams.get("popup") === "1") {
+      const url = request.nextUrl.clone();
+      url.pathname = "/shopify/complete";
+      url.search = "?reason=session_expired";
+      return NextResponse.redirect(url);
+    }
+
     // API clients (including the future mobile app) get a machine-readable 401,
     // never an HTML login redirect.
     if (path.startsWith("/api/")) {
