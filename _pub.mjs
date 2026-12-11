@@ -23,10 +23,10 @@ await p.waitForTimeout(2500);
 const input = p.locator("input[placeholder]").first();
 await input.fill("glass bowl, 4500 rupees, 20 pieces in stock");
 await input.press("Enter");
-for (let i=0;i<40;i++){ if (await p.getByRole("button", { name:/Publish to Shopify/ }).count()) break; await p.waitForTimeout(3000); }
-console.log("button:", await p.getByRole("button", { name:/Publish to Shopify/ }).count());
-await p.getByRole("button", { name:/Publish to Shopify/ }).click();
-for (let i=0;i<15;i++){ const t=await p.locator("main").innerText(); if (/Published to Shopify|Reconnect|kept/.test(t)) break; await p.waitForTimeout(4000); }
+for (let i=0;i<40;i++){ if (await p.getByRole("button", { name:/Upload to Shopify/ }).count()) break; await p.waitForTimeout(3000); }
+console.log("button:", await p.getByRole("button", { name:/Upload to Shopify/ }).count());
+await p.getByRole("button", { name:/Upload to Shopify/ }).click();
+for (let i=0;i<15;i++){ const t=await p.locator("main").innerText(); if (/Uploaded to Shopify|Reconnect|kept/.test(t)) break; await p.waitForTimeout(4000); }
 await p.waitForTimeout(1500);
 await p.screenshot({ path:"/home/user/prod-published.png" });
 console.log((await p.locator("main").innerText()).split("\n").filter(l=>l.trim()).slice(-7).join(" / "));

@@ -33,6 +33,7 @@ import {
   ChevronDown,
   Camera
 } from 'lucide-react';
+import ShopifyStudioCard from '@/components/shopify-studio-card';
 
 // ============================================================================
 // CUSTOM SVG LOGOS & 3D-STYLE STICKERS (MATCHING REFERENCE AESTHETIC)
@@ -1472,117 +1473,34 @@ export default function AgentSurface({
                   </div>
                 )}
 
-                {/* One studio card, switchable variations */}
-                {studioImages.length > 0 && (
-                  <div className="rounded-2xl border border-white/[0.08] bg-[#12141f]/80 overflow-hidden">
-                    <div className="relative bg-[#0d0f18]">
-                      {/* eslint-disable-next-line @next/next/no-img-element */}
-                      <img
-                        src={studioImages[activeImage]}
-                        alt={`Studio variation ${activeImage + 1}`}
-                        className="w-full aspect-square object-cover bg-[#0d0f18]"
-                      />
-                      {studioImages.length > 1 && (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => setActiveImage((n) => (n - 1 + studioImages.length) % studioImages.length)}
-                            aria-label="Previous variation"
-                            className="absolute left-2 top-1/2 -translate-y-1/2 w-8 h-8 rounded-full bg-black/55 hover:bg-black/75 border border-white/15 text-white flex items-center justify-center transition-colors cursor-pointer"
-                          >
-                            <ChevronLeft className="w-4 h-4" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setActiveImage((n) => (n + 1) % studioImages.length)}
-                            aria-label="Next variation"
-                            className="absolute right-2 top-1/2 -translate-y-1/2 w-8 h-8 rounded-full bg-black/55 hover:bg-black/75 border border-white/15 text-white flex items-center justify-center transition-colors cursor-pointer"
-                          >
-                            <ChevronRight className="w-4 h-4" />
-                          </button>
-                        </>
-                      )}
-                      <span className="absolute bottom-2 right-2 px-2 py-0.5 rounded-full bg-black/65 border border-white/15 text-[10.5px] text-slate-200">
-                        {activeImage + 1} / {studioImages.length}
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between gap-2 px-3 py-2">
-                      <span className="text-[11.5px] text-slate-400">
-                        {STUDIO_LABELS[activeImage] ?? `Variation ${activeImage + 1}`}
-                        <span className="text-slate-600"> · {studioImages.length - 1} generated</span>
-                      </span>
-                      {studioImages.length > 1 && (
-                        <div className="flex items-center gap-1.5">
-                          {studioImages.map((_, i) => (
-                            <button
-                              key={i}
-                              type="button"
-                              onClick={() => setActiveImage(i)}
-                              aria-label={`Variation ${i + 1}`}
-                              className={`px-2 py-0.5 rounded-full border text-[10.5px] font-medium transition-colors cursor-pointer ${
-                                i === activeImage
-                                  ? 'bg-indigo-500/20 border-indigo-400/45 text-indigo-100'
-                                  : 'bg-white/[0.04] border-white/10 text-slate-400 hover:text-slate-200'
-                              }`}
-                            >
-                              {i + 1}
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                    </div>
+                {/* The delivered studio card is the final surface: it carries the
+                    generated images, the merchant's numbers and the single publish
+                    action, so nothing needs a separate button further down. */}
+                {studioImages.length > 0 && createdProductId && (
+                  <div className="w-full flex justify-center pt-1">
+                    <ShopifyStudioCard
+                      product={{
+                        title: draft.title,
+                        description: draft.description,
+                        channel: draft.channel,
+                        price: draft.price,
+                        inventory: draft.inventory,
+                        weight: draft.inferred_weight,
+                      }}
+                      images={studioImages}
+                      isPublishing={uploadState === 'uploading'}
+                      needsReconnect={shopifyNeedsReconnect}
+                      statusMessage={uploadError}
+                      publishedUrl={shopifyAdminUrl}
+                      onPublishToShopify={() => void uploadToShopify()}
+                      onReconnectShopify={() => {
+                        window.location.href = '/dashboard';
+                      }}
+                    />
                   </div>
                 )}
 
-                {/* Final commit: the seller decides when the store is written */}
-                {createdProductId && !runActive && (
-                  <div className="flex flex-col gap-2 pt-1">
-                    {uploadState === 'done' ? (
-                      <div className="flex flex-wrap gap-2">
-                        <Link
-                          href={`/products/${createdProductId}`}
-                          className="flex-1 text-center rounded-xl bg-white/[0.06] hover:bg-white/[0.1] border border-white/12 text-slate-100 text-[12.5px] font-semibold py-2.5 transition-colors"
-                        >
-                          Open product
-                        </Link>
-                        {shopifyAdminUrl && (
-                          <a
-                            href={shopifyAdminUrl}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="flex-1 text-center rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/30 text-emerald-100 text-[12.5px] font-semibold py-2.5 transition-colors"
-                          >
-                            View live listing
-                          </a>
-                        )}
-                      </div>
-                    ) : (
-                      <div className="flex flex-wrap gap-2">
-                        <button
-                          type="button"
-                          onClick={() => void uploadToShopify()}
-                          disabled={uploadState === 'uploading'}
-                          className="flex-1 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 text-white text-[13px] font-semibold py-3 shadow-[0_10px_30px_rgba(79,70,229,0.35)] transition-colors cursor-pointer"
-                        >
-                          {uploadState === 'uploading' ? 'Uploading…' : 'Upload to Shopify'}
-                        </button>
-                        {shopifyNeedsReconnect && (
-                          <Link
-                            href="/dashboard"
-                            className="flex-1 text-center rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/35 text-amber-100 text-[13px] font-semibold py-3 transition-colors"
-                          >
-                            Reconnect Shopify
-                          </Link>
-                        )}
-                      </div>
-                    )}
-                    {uploadError && (
-                      <p className="text-[11.5px] text-rose-200 bg-rose-500/10 border border-rose-400/25 rounded-xl px-3 py-2">
-                        {uploadError} Your product, details and images are kept.
-                      </p>
-                    )}
-                  </div>
-                )}
+
               </div>
             )}
 
