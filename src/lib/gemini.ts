@@ -249,6 +249,9 @@ export async function generateStudioImage(params: {
   prompt: string;
   sourceImage: { base64: string; mimeType: string };
   aspectRatio?: "1:1" | "3:4" | "4:3";
+  /** Pixel budget for the output. One value for every shot keeps the studio
+   *  card a uniform size instead of a mix of tall and wide frames. */
+  imageSize?: "1K" | "2K";
   /** Caller-supplied ceiling. Image models are slower than text; the caller knows
    *  what the surrounding request can afford. */
   timeoutMs?: number;
@@ -265,7 +268,7 @@ export async function generateStudioImage(params: {
     ],
     generationConfig: {
       responseModalities: ["IMAGE"],
-      imageConfig: { aspectRatio: params.aspectRatio ?? "1:1" },
+      imageConfig: { aspectRatio: params.aspectRatio ?? "1:1", imageSize: params.imageSize ?? "1K" },
     },
   }, { timeoutMs: params.timeoutMs });
 

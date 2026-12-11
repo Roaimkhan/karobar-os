@@ -588,7 +588,7 @@ export default function AgentSurface({
 
       setShopifyAdminUrl(json?.data?.admin_url ?? null);
       setUploadState('done');
-      setRunEvents((prev) => [...prev, { message: 'Published to Shopify. It is live in your store.', tone: 'ok' }]);
+      setRunEvents((prev) => [...prev, { message: 'Uploaded to Shopify. Your product is live.', tone: 'ok' }]);
     } catch (err) {
       setUploadError(err instanceof Error ? err.message : 'The upload did not complete.');
       setUploadState('idle');
@@ -1480,7 +1480,7 @@ export default function AgentSurface({
                       <img
                         src={studioImages[activeImage]}
                         alt={`Studio variation ${activeImage + 1}`}
-                        className="w-full max-h-[300px] object-contain"
+                        className="w-full aspect-square object-cover bg-[#0d0f18]"
                       />
                       {studioImages.length > 1 && (
                         <>
@@ -1519,10 +1519,14 @@ export default function AgentSurface({
                               type="button"
                               onClick={() => setActiveImage(i)}
                               aria-label={`Variation ${i + 1}`}
-                              className={`h-1.5 rounded-full transition-all cursor-pointer ${
-                                i === activeImage ? 'w-5 bg-indigo-400' : 'w-1.5 bg-white/25 hover:bg-white/40'
+                              className={`px-2 py-0.5 rounded-full border text-[10.5px] font-medium transition-colors cursor-pointer ${
+                                i === activeImage
+                                  ? 'bg-indigo-500/20 border-indigo-400/45 text-indigo-100'
+                                  : 'bg-white/[0.04] border-white/10 text-slate-400 hover:text-slate-200'
                               }`}
-                            />
+                            >
+                              {i + 1}
+                            </button>
                           ))}
                         </div>
                       )}
@@ -1560,7 +1564,7 @@ export default function AgentSurface({
                           disabled={uploadState === 'uploading'}
                           className="flex-1 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 text-white text-[13px] font-semibold py-3 shadow-[0_10px_30px_rgba(79,70,229,0.35)] transition-colors cursor-pointer"
                         >
-                          {uploadState === 'uploading' ? 'Publishing…' : 'Publish to Shopify'}
+                          {uploadState === 'uploading' ? 'Uploading…' : 'Upload to Shopify'}
                         </button>
                         {shopifyNeedsReconnect && (
                           <Link

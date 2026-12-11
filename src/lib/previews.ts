@@ -399,7 +399,10 @@ export async function generatePreviewForProduct(params: {
           const img = await generateStudioImage({
             prompt: `${clause}\n\nShot direction: ${shot.direction}`,
             sourceImage: source,
-            aspectRatio: shot.kind === "generated_lifestyle" ? "4:3" : "1:1",
+            // Uniform 1:1 at 1K for every shot — a mixed set of frames made the
+            // single studio card jump size as the merchant paged through it.
+            aspectRatio: "1:1",
+            imageSize: "1K",
             // Leave room for the uploads and the database writes that follow.
             timeoutMs: IMAGE_SHOT_TIMEOUT_MS,
           });
