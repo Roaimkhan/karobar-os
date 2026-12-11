@@ -239,26 +239,122 @@ export function createLiveShopifyClient(params: {
       return data.product ? mapProduct(data.product, shopDomain) : null;
     },
 
+    /**
+     * Makes a product purchasable.
+     *
+     * Two separate things have to be true, and doing only one is the classic
+     * half-published product:
+     *
+     *   status ACTIVE  — the product itself is live (not DRAFT/ARCHIVED)
+     *   published to a channel — otherwise it is active-but-invisible
+     *
+     * The previous version hardcoded `gid://shopify/Publication/1`, which does not
+     * exist on a real store (this shop's Online Store is Publication/236846383179).
+     * Shopify accepts that mutation without complaint, so publishing silently did
+     * nothing. We resolve the Online Store channel by name instead.
+     */
     async productPublish(id: string) {
+      const publication = await this.onlineStorePublication();
+
+      // Already active + already on the channel means there is nothing to do.
+      const before = await this.productGet(id);
+      if (!before) throw new ShopifyError("not_found", "This product no longer exists in Shopify.");
+
+      if (before.status !== "ACTIVE") {
+        const setStatus = await gql<{
+          productUpdate: { product: { id: string } | null; userErrors: Array<{ field?: string[]; message: string }> };
+        }>(
+          /* GraphQL */ `
+            mutation ProductActivate($product: ProductUpdateInput!) {
+              productUpdate(product: $product) {
+                product { id status }
+                userErrors { field message }
+              }
+            }
+          `,
+          { product: { id, status: "ACTIVE" } },
+        );
+        const err = setStatus.productUpdate.userErrors?.[0];
+        if (err) {
+          throw new ShopifyError("publish_failed", `Shopify could not activate this product: ${err.message}`);
+        }
+      }
+
       const data = await gql<{
-        publishablePublish: { userErrors: Array<{ message: string }>; publishable: { resourcePublicationOnCurrentPublication?: { publication: { id: string } } } };
+        publishablePublish: { userErrors: Array<{ field?: string[]; message: string }> };
       }>(
         /* GraphQL */ `
-          mutation ProductPublish($id: ID!) {
-            publishablePublish(id: $id, input: [{ publicationId: "gid://shopify/Publication/1" }]) {
-              userErrors { message }
-              publishable { resourcePublicationOnCurrentPublication { publication { id } } }
+          mutation ProductPublish($id: ID!, $input: [PublicationInput!]!) {
+            publishablePublish(id: $id, input: $input) {
+              userErrors { field message }
             }
           }
         `,
-        { id },
+        { id, input: [{ publicationId: publication.id }] },
       );
-      if (data.publishablePublish.userErrors?.length) {
-        throw new ShopifyError("publish_failed", "Shopify could not publish this product.");
+
+      const pubErr = data.publishablePublish.userErrors?.[0];
+      if (pubErr) {
+        throw new ShopifyError(
+          "publish_failed",
+          `Shopify could not publish this product to ${publication.name}: ${pubErr.message}`,
+        );
       }
+
       const after = await this.productGet(id);
       if (!after) throw new ShopifyError("not_found", "Product disappeared after publishing.");
       return after;
+    },
+
+    /**
+     * Whether the storefront is actually reachable by a customer.
+     *
+     * `status: ACTIVE` + a channel publication still means nothing if the store
+     * is behind Shopify's password page — the product is live but unreachable.
+     * We report this rather than claiming "available to customers" on the
+     * strength of the API flags alone.
+     */
+    async storefrontStatus() {
+      const data = await gql<{
+        shop: { primaryDomain: { url: string } };
+        onlineStore: { passwordProtection: { enabled: boolean } } | null;
+      }>(
+        /* GraphQL */ `
+          query StorefrontStatus {
+            shop { primaryDomain { url } }
+            onlineStore { passwordProtection { enabled } }
+          }
+        `,
+      );
+      return {
+        url: data.shop?.primaryDomain?.url ?? `https://${shopDomain}`,
+        passwordProtected: data.onlineStore?.passwordProtection?.enabled ?? false,
+      };
+    },
+
+    /**
+     * Resolves the "Online Store" sales channel.
+     *
+     * Matched by name because publication GIDs are store-specific and must never
+     * be hardcoded. A store with no Online Store channel (headless-only) cannot be
+     * made purchasable this way, so we say that instead of pretending.
+     */
+    async onlineStorePublication() {
+      const data = await gql<{ publications: { nodes: Array<{ id: string; name: string }> } }>(
+        /* GraphQL */ `
+          query OnlineStoreChannel {
+            publications(first: 20) { nodes { id name } }
+          }
+        `,
+      );
+      const found = data.publications.nodes.find((p) => p.name.toLowerCase() === "online store");
+      if (!found) {
+        throw new ShopifyError(
+          "no_online_store",
+          "This store has no Online Store sales channel, so products cannot be published to a storefront.",
+        );
+      }
+      return found;
     },
 
     async findProductByMarker(marker: string) {

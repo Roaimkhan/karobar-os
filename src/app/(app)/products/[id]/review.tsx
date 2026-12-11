@@ -40,6 +40,7 @@ export function PreviewReview({
   imageModel,
   alreadyDrafted,
   shopifyAdminUrl,
+  isPublished,
 }: {
   productId: string;
   preview: PreviewView | null;
@@ -47,12 +48,17 @@ export function PreviewReview({
   imageModel: string | null;
   alreadyDrafted: boolean;
   shopifyAdminUrl: string | null;
+  isPublished: boolean;
 }) {
   const router = useRouter();
   const [busy, setBusy] = useState(false);
   const [regenerating, setRegenerating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<{ admin_url: string | null } | null>(null);
+  const [publishing, setPublishing] = useState(false);
+  const [publishError, setPublishError] = useState<string | null>(null);
+  const [published, setPublished] = useState(isPublished);
+  const [live, setLive] = useState<{ url: string | null; locked: boolean } | null>(null);
 
   async function regenerate() {
     setRegenerating(true);
@@ -110,6 +116,52 @@ export function PreviewReview({
       setError(err instanceof Error ? err.message : "Approval failed.");
     } finally {
       setBusy(false);
+    }
+  }
+
+  /**
+   * Publishing is a second, explicit decision — separate from approval.
+   *
+   * The confirm dialog exists because this is the one step with an external
+   * consequence: once it succeeds, a customer can find and buy the product.
+   */
+  async function publish() {
+    const ok = window.confirm(
+      "Publish this product to your Online Store?\n\nCustomers will be able to see and buy it immediately.",
+    );
+    if (!ok) return;
+
+    setPublishing(true);
+    setPublishError(null);
+    try {
+      const res = await fetch(`/api/v1/products/${productId}/publish`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Idempotency-Key": crypto.randomUUID() },
+        body: JSON.stringify({ confirm_publish: true }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json?.error?.message ?? "Publishing failed.");
+
+      const execution = json?.data?.execution;
+      if (execution?.status === "succeeded") {
+        setPublished(true);
+        setLive({
+          url: execution?.shopify?.online_store_url ?? null,
+          locked: Boolean(execution?.shopify?.storefront_locked),
+        });
+        router.refresh();
+        return;
+      }
+      throw new Error(
+        execution?.error ??
+          (execution?.status === "queued"
+            ? "Shopify is busy — the publish will retry automatically."
+            : "Publishing failed."),
+      );
+    } catch (err) {
+      setPublishError(err instanceof Error ? err.message : "Publishing failed.");
+    } finally {
+      setPublishing(false);
     }
   }
 
@@ -251,7 +303,16 @@ export function PreviewReview({
             ) : null}
             <br />
             <span className="small">
-              It is a <strong>draft</strong> — not visible to customers. Publishing is a separate step.
+              {published ? (
+                <>
+                  It is <strong>published</strong> to your Online Store — customers can see and buy it.
+                </>
+              ) : (
+                <>
+                  It is a <strong>draft</strong> — not visible to customers. Publishing is a separate
+                  step below.
+                </>
+              )}
             </span>
           </div>
         ) : (
@@ -274,6 +335,56 @@ export function PreviewReview({
             <button type="button" className="ghost">Back to dashboard</button>
           </Link>
         </div>
+
+        {approved ? (
+          <div style={{ marginTop: 26, paddingTop: 20, borderTop: "1px solid rgba(255,255,255,0.12)" }}>
+            <h3 style={{ margin: "0 0 6px" }}>Publish</h3>
+            {published ? (
+              <div className="okbox">
+                This product is <strong>published</strong> to your Online Store.
+                {live?.url ? (
+                  <>
+                    {" "}
+                    <a href={live.url} target="_blank" rel="noreferrer">
+                      View it on your storefront →
+                    </a>
+                  </>
+                ) : null}
+                <br />
+                {live?.locked ? (
+                  // Being honest matters more than sounding finished. The product
+                  // IS published, but a customer still cannot reach it while the
+                  // store is behind Shopify's password page.
+                  <span className="small">
+                    <strong>Your storefront is still password-protected</strong>, so customers cannot
+                    reach it yet. In Shopify Admin go to <em>Online Store → Preferences</em> and remove
+                    the password to open your shop. You can still edit or unpublish this product
+                    there too.
+                  </span>
+                ) : (
+                  <span className="small">
+                    Customers can now find and buy it. You can still edit or unpublish it from Shopify
+                    Admin.
+                  </span>
+                )}
+              </div>
+            ) : (
+              <>
+                <p className="muted small" style={{ marginTop: 0 }}>
+                  Publishing makes the draft <strong>visible and purchasable</strong> on your
+                  storefront. This is the step customers can see, so it is confirmed separately from
+                  approving the copy.
+                </p>
+                {publishError ? (
+                  <div className="err" style={{ marginBottom: 12 }}>{publishError}</div>
+                ) : null}
+                <button onClick={publish} disabled={publishing}>
+                  {publishing ? "Publishing…" : "Publish to Online Store"}
+                </button>
+              </>
+            )}
+          </div>
+        ) : null}
       </div>
     </>
   );

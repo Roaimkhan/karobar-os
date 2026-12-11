@@ -68,6 +68,12 @@ export type ShopifyClient = {
   productGet(id: string): Promise<ShopifyProduct | null>;
   productPublish(id: string): Promise<ShopifyProduct>;
 
+  /** Resolves the store's "Online Store" sales channel by name. */
+  onlineStorePublication(): Promise<{ id: string; name: string }>;
+
+  /** Storefront URL and whether Shopify's password gate is still up. */
+  storefrontStatus(): Promise<{ url: string; passwordProtected: boolean }>;
+
   /** Look up by an idempotency marker we set in a metafield/tag. */
   findProductByMarker(marker: string): Promise<ShopifyProduct | null>;
 

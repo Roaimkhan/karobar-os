@@ -17,7 +17,7 @@ export default async function ProductPage({ params }: { params: Promise<{ id: st
   // Scoped by org at the query level — a guessed id from another tenant is a 404.
   const { data: product } = await db
     .from("products")
-    .select("id, org_id, title_hint, category, status, shopify_admin_url, shopify_product_id, price_minor, currency")
+    .select("id, org_id, title_hint, category, status, shopify_admin_url, shopify_product_id, published_at, price_minor, currency")
     .eq("id", id)
     .eq("org_id", tenant.orgId)
     .maybeSingle();
@@ -68,6 +68,7 @@ export default async function ProductPage({ params }: { params: Promise<{ id: st
         imageModel={configured ? GEMINI_IMAGE_MODEL : null}
         alreadyDrafted={Boolean(product.shopify_product_id)}
         shopifyAdminUrl={product.shopify_admin_url}
+        isPublished={product.status === "published" || Boolean(product.published_at)}
       />
     </>
   );
