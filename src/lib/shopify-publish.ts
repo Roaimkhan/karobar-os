@@ -32,6 +32,12 @@ export function publishJobDedupeKey(params: { productId: string; revisionId: str
  * Reads the storefront's current reachability without performing a write.
  * Used to keep the UI truthful on repeat presses and after a reused job.
  */
+/** Admin deep link for the store's password setting, derived from its domain. */
+function shopPreferencesUrl(storefrontUrl: string): string {
+  const handle = storefrontUrl.replace(/^https?:\/\//, "").replace(/\.myshopify\.com.*$/, "");
+  return `https://admin.shopify.com/store/${handle}/online_store/preferences`;
+}
+
 async function currentStorefront(params: { orgId: string; storeId: string; productId: string }) {
   const { orgId, storeId, productId } = params;
   const { data: store } = await adminClient()
@@ -96,6 +102,8 @@ export type PublishOutcome = {
   status: string;
   /** True when Shopify's storefront password gate is still up. */
   storefrontLocked: boolean;
+  /** Deep link to the Shopify screen that controls the password gate. */
+  unlockUrl: string | null;
   reused: boolean;
 };
 
@@ -131,6 +139,7 @@ export async function executePublishProductJob(params: { jobId: string }): Promi
       onlineStoreUrl: fresh?.productUrl ?? result.onlineStoreUrl ?? null,
       status: result.status ?? "ACTIVE",
       storefrontLocked: fresh?.passwordProtected ?? result.storefrontLocked ?? false,
+      unlockUrl: result.unlockUrl ?? (fresh ? shopPreferencesUrl(fresh.url) : null),
       reused: true,
     };
   }
@@ -177,6 +186,12 @@ export async function executePublishProductJob(params: { jobId: string }): Promi
     // than claiming "live" without saying where.
     const channel = await client.onlineStorePublication().catch(() => null);
     const storefront = await client.storefrontStatus().catch(() => null);
+
+    // Shopify exposes password protection as READ-ONLY on the Admin API — there
+    // is no mutation for it — so the most we can do is send the merchant to the
+    // one screen that controls it.
+    const shopHandle = store.shop_domain.replace(/\.myshopify\.com$/, "");
+    const unlockUrl = `https://admin.shopify.com/store/${shopHandle}/online_store/preferences`;
 
     await db
       .from("products")
@@ -225,6 +240,7 @@ export async function executePublishProductJob(params: { jobId: string }): Promi
       onlineStoreUrl: storefront ? `${storefront.url}/products/${published.handle}` : null,
       status: published.status,
       storefrontLocked: storefront?.passwordProtected ?? false,
+      unlockUrl,
       reused: false,
     };
 

@@ -58,7 +58,9 @@ export function PreviewReview({
   const [publishing, setPublishing] = useState(false);
   const [publishError, setPublishError] = useState<string | null>(null);
   const [published, setPublished] = useState(isPublished);
-  const [live, setLive] = useState<{ url: string | null; locked: boolean } | null>(null);
+  const [live, setLive] = useState<{ url: string | null; locked: boolean; unlockUrl: string | null } | null>(
+    null,
+  );
 
   async function regenerate() {
     setRegenerating(true);
@@ -148,6 +150,7 @@ export function PreviewReview({
         setLive({
           url: execution?.shopify?.online_store_url ?? null,
           locked: Boolean(execution?.shopify?.storefront_locked),
+          unlockUrl: execution?.shopify?.unlock_url ?? null,
         });
         router.refresh();
         return;
@@ -357,9 +360,14 @@ export function PreviewReview({
                   // store is behind Shopify's password page.
                   <span className="small">
                     <strong>Your storefront is still password-protected</strong>, so customers cannot
-                    reach it yet. In Shopify Admin go to <em>Online Store → Preferences</em> and remove
-                    the password to open your shop. You can still edit or unpublish this product
-                    there too.
+                    reach it yet.{" "}
+                    {live.unlockUrl ? (
+                      <a href={live.unlockUrl} target="_blank" rel="noreferrer">
+                        Open the password setting →
+                      </a>
+                    ) : null}{" "}
+                    Remove the password there to open your shop to the public. Shopify does not allow
+                    apps to change this setting.
                   </span>
                 ) : (
                   <span className="small">
