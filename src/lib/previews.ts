@@ -430,7 +430,9 @@ export async function generatePreviewForProduct(params: {
       const failures = settled.filter((r): r is PromiseRejectedResult => r.status === "rejected");
 
       if (generated.length) {
-        stagedPaths = [sourcePath, ...generated];
+        // Only the generated studio shots. The merchant's upload was the input,
+        // not the deliverable: it has no place in the listing's gallery.
+        stagedPaths = generated;
         imageStatus = "ready";
         imageProvider = "gemini";
         imageModel = GEMINI_IMAGE_MODEL;
