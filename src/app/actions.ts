@@ -6,9 +6,10 @@ import { z } from "zod";
 
 import { createClient } from "@/lib/supabase/server";
 import { adminClient } from "@/lib/supabase/admin";
-import { storeCredential } from "@/lib/shopify/credentials";
+import { mintClientCredentialsToken, storeCredential } from "@/lib/shopify/credentials";
 import { requireTenant, assertCanMutate } from "@/lib/tenancy";
 import { AppError } from "@/lib/errors";
+import { DEFAULT_SCOPES } from "@/lib/shopify/oauth";
 
 /**
  * Server actions. Every mutation:
@@ -20,7 +21,13 @@ import { AppError } from "@/lib/errors";
 
 export type ActionState = { error?: string; ok?: string } | null;
 
-const SHOP_DOMAIN = /^[a-z0-9][a-z0-9-]*\.myshopify\.com$/;
+// Accepts a bare handle or the full admin URL; the callback UI promises both.
+const SHOP_DOMAIN = /^([a-z0-9][a-z0-9-]*\.myshopify\.com|[a-z0-9][a-z0-9-]*)$/;
+
+function toShopDomain(raw: string): string {
+  const v = raw.trim().toLowerCase();
+  return v.endsWith(".myshopify.com") ? v : `${v}.myshopify.com`;
+}
 
 // ---------------------------------------------------------------------------
 // Sign out
@@ -107,11 +114,19 @@ export async function connectStoreAction(_prev: ActionState, formData: FormData)
     return { error: parsed.error.issues[0]?.message ?? "Invalid store details" };
   }
 
-  const { shopDomain, accessToken } = parsed.data;
+  const shopDomain = toShopDomain(parsed.data.shopDomain);
+  const { accessToken } = parsed.data;
   const mode = (process.env.SHOPIFY_MODE ?? "mock").toLowerCase();
 
-  if (mode === "live" && !accessToken) {
-    return { error: "A Shopify Admin API access token is required in live mode." };
+  // The token-paste flow is gone; in live mode access comes from a grant
+  // (client credentials, or OAuth when this deployment is a Partner-org app).
+  // Only an explicitly supplied token is still honoured.
+  if (mode === "live" && accessToken === undefined) {
+    const grant = (process.env.SHOPIFY_GRANT ?? "").trim().toLowerCase();
+    const direct = grant === "client_credentials" || grant === "direct";
+    if (!direct) {
+      return { error: "This deployment connects through the Shopify popup, not this form." };
+    }
   }
   if (accessToken && accessToken.length < 20) {
     return { error: "That token looks too short to be a Shopify Admin API token." };
@@ -139,7 +154,7 @@ export async function connectStoreAction(_prev: ActionState, formData: FormData)
         platform: "shopify",
         shop_domain: shopDomain,
         connection_status: "connected",
-        scopes: ["read_products", "write_products", "read_inventory", "write_inventory", "read_orders"],
+        scopes: [...DEFAULT_SCOPES],
         created_by: tenant.userId,
       },
       { onConflict: "org_id,shop_domain" },
@@ -151,6 +166,9 @@ export async function connectStoreAction(_prev: ActionState, formData: FormData)
     return { error: "Could not save the store connection." };
   }
 
+  let scopes: string[] = DEFAULT_SCOPES;
+  let authMode: "client_credentials" | "custom_token" | "untokenized" = "untokenized";
+
   // In mock mode there is no real token; we record that explicitly rather than
   // fabricating a credential row.
   if (mode === "live" && accessToken) {
@@ -159,11 +177,43 @@ export async function connectStoreAction(_prev: ActionState, formData: FormData)
         storeId: store.id as string,
         accessToken,
         authMode: "custom_token",
-        scopes: ["read_products", "write_products", "read_inventory", "write_inventory", "read_orders"],
+        scopes: ["read_products", "write_products", "read_inventory", "write_inventory"],
       });
+      authMode = "custom_token";
     } catch (err) {
       if (err instanceof AppError) return { error: err.message };
       return { error: "Could not secure the store credentials." };
+    }
+  } else if (mode === "live") {
+    // Dev Dashboard apps that live in the store's OWN organization use the client
+    // credentials grant: no authorize URL, no callback. Proving it works now — by
+    // minting a token and reading the shop back — is the difference between
+    // "saved a handle" and "actually connected".
+    try {
+      const minted = await mintClientCredentialsToken(shopDomain);
+      await storeCredential({
+        storeId: store.id as string,
+        accessToken: minted.accessToken,
+        authMode: "client_credentials",
+        scopes: minted.scopes.length ? minted.scopes : [...DEFAULT_SCOPES],
+        accessTokenExpiresAt: minted.accessTokenExpiresAt,
+      });
+      scopes = minted.scopes.length ? minted.scopes : [...DEFAULT_SCOPES];
+      authMode = "client_credentials";
+    } catch (err) {
+      // Roll the store row back so the workspace is not left claiming a
+      // connection that has no credentials behind it.
+      await db.from("stores").delete().eq("id", store.id).eq("org_id", tenant.orgId);
+
+      if (err instanceof AppError) {
+        return {
+          error:
+            err.code === "client_credentials_failed"
+              ? "Shopify refused the app credentials for that store. The app must be created in the same organization as the store."
+              : err.message,
+        };
+      }
+      return { error: "Could not reach Shopify to verify the connection." };
     }
   }
 
@@ -174,7 +224,7 @@ export async function connectStoreAction(_prev: ActionState, formData: FormData)
     action: "store.connected",
     entity_type: "store",
     entity_id: store.id,
-    after: { shop_domain: shopDomain, mode },
+    after: { shop_domain: shopDomain, mode, auth_mode: authMode },
     metadata: { auth: "session" },
   });
 

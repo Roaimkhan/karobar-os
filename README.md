@@ -299,6 +299,26 @@ node scripts/screens-phase2.mjs   # screenshots of dashboard / intake / review
 
 ---
 
+## Two connection paths (pick one per deployment)
+
+Both grants use the **same** `SHOPIFY_API_KEY` / `SHOPIFY_API_SECRET`, so the
+deployment has to be told which one it is via `SHOPIFY_GRANT`.
+
+| `SHOPIFY_GRANT` | App lives in | Store connect UX | Installs on |
+| --- | --- | --- | --- |
+| `authorization_code` *(default)* | Partner org | popup, one click | one store (custom) — or any store once a **public** app is reviewed |
+| `client_credentials` | the **store's own** organization | single handle field, verified immediately | stores in that org |
+
+The second path has **no authorize URL, no install link and no callback** — Shopify
+issues a ~24h token from the client id + secret (`grant_type=client_credentials`),
+and the app re-mints it before expiry. Nothing to open in a popup, which is why the
+UX is a plain field rather than a button that spins.
+
+Connecting via client credentials **verifies immediately**: we mint a token and only
+mark the store connected if Shopify accepts it. If it refuses, the store row is
+deleted again so the workspace never claims a connection with no credentials behind
+it.
+
 ## Connecting Shopify (popup, one click)
 
 `Connect Shopify store` opens a small popup; the merchant approves on Shopify; the

@@ -19,9 +19,38 @@ export function shopifyDefaultShop(): string | null {
   return normalizeShopDomain(raw);
 }
 
-export function shopifyConnectConfig(): { oauthReady: boolean; defaultShop: string | null } {
-  const oauthReady = Boolean(
+export type ConnectMode = "popup" | "direct" | "none";
+
+/**
+ * How this deployment connects a store.
+ *
+ *  - `popup`  — a Partner-org app with authorization code grant: the one-click
+ *               window flow. The product path for many merchants.
+ *  - `direct` — the app lives in the store's own organization, so there is no
+ *               authorize URL to open. Shopify issues a ~24h token via the client
+ *               credentials grant instead. Both grants use the same client id +
+ *               secret, which is why this has to be chosen explicitly rather than
+ *               inferred.
+ *  - `none`   — no credentials configured on the deployment.
+ */
+export function shopifyConnectConfig(): {
+  mode: ConnectMode;
+  oauthReady: boolean;
+  defaultShop: string | null;
+} {
+  const configured = Boolean(
     process.env.SHOPIFY_API_KEY?.trim() && process.env.SHOPIFY_API_SECRET?.trim(),
   );
-  return { oauthReady, defaultShop: oauthReady ? shopifyDefaultShop() : null };
+  if (!configured) return { mode: "none", oauthReady: false, defaultShop: null };
+
+  const explicit = (process.env.SHOPIFY_GRANT ?? "").trim().toLowerCase();
+  let mode: ConnectMode;
+  if (explicit === "client_credentials" || explicit === "direct") mode = "direct";
+  else if (explicit === "authorization_code" || explicit === "popup") mode = "popup";
+  // Default deliberately stays the popup: it is the only path that can serve more
+  // than one merchant, and silently downgrading a product deployment would be worse
+  // than requiring one explicit env var for a single-store demo.
+  else mode = "popup";
+
+  return { mode, oauthReady: true, defaultShop: shopifyDefaultShop() };
 }

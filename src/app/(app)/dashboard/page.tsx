@@ -53,7 +53,7 @@ export default async function DashboardPage() {
   const connectedCount = (stores ?? []).filter((s) => s.connection_status === "connected").length;
   const shopifyMode = (process.env.SHOPIFY_MODE ?? "mock").toLowerCase();
   const aiReady = geminiConfigured();
-  const { oauthReady, defaultShop } = shopifyConnectConfig();
+  const { mode: connectMode, oauthReady, defaultShop } = shopifyConnectConfig();
   const cred = store ? await getCredentialSummary(store.id) : null;
 
   return (
@@ -203,16 +203,50 @@ export default async function DashboardPage() {
           </>
         ) : (
           <>
-            <p className="muted">
-              Connect the store these agents should operate. One click — Shopify opens in a small
-              window, you approve, and it closes itself. Your workspace stays exactly where it is.
-            </p>
-
-            <ShopifyConnect
-              oauthReady={oauthReady}
-              defaultShop={defaultShop}
-              hasStore={false}
-            />
+            {connectMode === "direct" ? (
+              <>
+                <p className="muted">
+                  Connect the store these agents should operate. Enter its{" "}
+                  <code>.myshopify.com</code> address; we verify access with Shopify straight away
+                  and report exactly what was granted.
+                </p>
+                <FlashForm
+                  action={connectStoreAction}
+                  submitLabel="Connect store"
+                  pendingLabel="Checking with Shopify…"
+                >
+                  <div style={{ marginBottom: 12 }}>
+                    <label htmlFor="shopDomain">Store address</label>
+                    <input
+                      id="shopDomain"
+                      name="shopDomain"
+                      placeholder="your-shop.myshopify.com"
+                      defaultValue={defaultShop ?? ""}
+                      autoComplete="off"
+                      spellCheck={false}
+                      style={{ marginBottom: 4 }}
+                    />
+                    <p className="muted small" style={{ marginTop: 0 }}>
+                      The <code>.myshopify.com</code> address. The Shopify app must belong to the
+                      same organization as this store.
+                    </p>
+                  </div>
+                </FlashForm>
+              </>
+            ) : (
+              <>
+                <p className="muted">
+                  Connect the store these agents should operate. One click — Shopify opens in a
+                  small window, you approve, and it closes itself. Your workspace stays exactly
+                  where it is.
+                </p>
+                <ShopifyConnect
+                  oauthReady={oauthReady}
+                  defaultShop={defaultShop}
+                  hasStore={false}
+                />
+              </>
+            )}
           </>
         )}
       </div>
