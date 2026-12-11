@@ -25,8 +25,27 @@ import {
  */
 export const dynamic = "force-dynamic";
 
+/**
+ * Both outcomes land on /shopify/complete, which messages the opener popup and
+ * closes it (or redirects to the dashboard when there is no opener). A bare
+ * dashboard redirect cannot do that, so the popup would never report back.
+ */
+function finish(
+  origin: string,
+  params: { ok: boolean; shop?: string | null; reason?: string },
+) {
+  const qs = new URLSearchParams();
+  if (params.ok) {
+    qs.set("ok", "1");
+    if (params.shop) qs.set("shop", params.shop);
+  } else {
+    qs.set("reason", params.reason ?? "install_error");
+  }
+  return NextResponse.redirect(`${origin}/shopify/complete?${qs.toString()}`, { status: 302 });
+}
+
 function failure(origin: string, code: string) {
-  return NextResponse.redirect(`${origin}/dashboard?shopify_error=${encodeURIComponent(code)}`, { status: 302 });
+  return finish(origin, { ok: false, reason: code });
 }
 
 export async function GET(req: Request) {
@@ -47,8 +66,10 @@ export async function GET(req: Request) {
     const shop = normalizeShopDomain(url.searchParams.get("shop") ?? "");
     if (!shop) return failure(origin, "invalid_shop");
 
+    // The merchant pressed "Cancel" on Shopify's approval screen. That is a
+    // normal outcome, not an error — report it so the popup can say so.
     if (url.searchParams.get("error")) {
-      return failure(origin, "install_denied");
+      return failure(origin, "access_denied");
     }
 
     const code = url.searchParams.get("code");
@@ -75,7 +96,7 @@ export async function GET(req: Request) {
       token,
     });
 
-    return NextResponse.redirect(`${origin}/dashboard?shopify_connected=1`, { status: 302 });
+    return finish(origin, { ok: true, shop });
   } catch (err) {
     if (err instanceof AppError) return failure(origin, err.code);
     const { status } = toPublicError(err, requestId);

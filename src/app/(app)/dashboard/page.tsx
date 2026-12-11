@@ -5,7 +5,8 @@ import { createOrgAction, connectStoreAction, disconnectStoreAction } from "@/ap
 import { FlashForm } from "@/components/flash-form";
 import { AppError } from "@/lib/errors";
 import { geminiConfigured, GEMINI_IMAGE_MODEL } from "@/lib/gemini";
-import { shopifyOAuthConfigured } from "@/lib/shopify/oauth";
+import { shopifyConnectConfig } from "@/lib/shopify/connect-config";
+import { ShopifyConnect } from "@/components/shopify-connect";
 import { getCredentialSummary } from "@/lib/shopify/credentials";
 
 export const dynamic = "force-dynamic";
@@ -45,10 +46,14 @@ export default async function DashboardPage() {
       .eq("status", "pending"),
   ]);
 
-  const store = stores?.[0] ?? null;
+  // Only a genuinely connected store counts. A revoked row must NOT keep the
+  // "Disconnect store" UI on screen — it has to offer Connect again, otherwise a
+  // merchant who disconnects can never reconnect.
+  const store = (stores ?? []).find((s) => s.connection_status === "connected") ?? null;
+  const connectedCount = (stores ?? []).filter((s) => s.connection_status === "connected").length;
   const shopifyMode = (process.env.SHOPIFY_MODE ?? "mock").toLowerCase();
   const aiReady = geminiConfigured();
-  const oauthReady = shopifyOAuthConfigured();
+  const { oauthReady, defaultShop } = shopifyConnectConfig();
   const cred = store ? await getCredentialSummary(store.id) : null;
 
   return (
@@ -122,7 +127,7 @@ export default async function DashboardPage() {
       </div>
 
       <div className="grid grid-3">
-        <Stat label="Connected stores" value={String(stores?.length ?? 0)} />
+        <Stat label="Connected stores" value={String(connectedCount)} />
         <Stat label="Products in pipeline" value={String(products?.length ?? 0)} />
         <Stat label="Awaiting your approval" value={String(pendingApprovals?.length ?? 0)} />
       </div>
@@ -199,63 +204,15 @@ export default async function DashboardPage() {
         ) : (
           <>
             <p className="muted">
-              Connect the store these agents should operate. OAuth is the recommended path — it issues an
-              expiring token that refreshes itself.
+              Connect the store these agents should operate. One click — Shopify opens in a small
+              window, you approve, and it closes itself. Your workspace stays exactly where it is.
             </p>
 
-            {oauthReady ? (
-              <form method="GET" action="/api/v1/shopify/install" style={{ marginBottom: 18 }}>
-                <label htmlFor="shop">Store address</label>
-                <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
-                  <input
-                    id="shop"
-                    name="shop"
-                    placeholder="my-shop.myshopify.com"
-                    required
-                    autoComplete="off"
-                    style={{ flex: "1 1 260px" }}
-                  />
-                  <button type="submit">Connect with Shopify</button>
-                </div>
-                <p className="muted small" style={{ marginTop: 8 }}>
-                  You&apos;ll be asked to approve read/write access to products and inventory.
-                </p>
-              </form>
-            ) : null}
-
-            <details open={!oauthReady}>
-              <summary className="muted small" style={{ cursor: "pointer", marginBottom: 10 }}>
-                {oauthReady ? "Or paste a custom app Admin API token" : "Connect with a custom app token"}
-              </summary>
-              <p className="muted small">
-                Create a custom app in Shopify Admin with product + inventory scopes and paste its Admin
-                API access token. It is encrypted before storage and never leaves the server.
-              </p>
-              <FlashForm action={connectStoreAction} submitLabel="Connect store" pendingLabel="Connecting…">
-                <label htmlFor="shopDomain">Shopify store handle</label>
-                <input
-                  id="shopDomain"
-                  name="shopDomain"
-                  placeholder="your-shop.myshopify.com"
-                  required
-                  autoComplete="off"
-                />
-                <label htmlFor="accessToken" style={{ marginTop: 14 }}>
-                  Admin API access token <span className="muted small">(live mode only)</span>
-                </label>
-                <input
-                  id="accessToken"
-                  name="accessToken"
-                  type="password"
-                  placeholder="shpat_…"
-                  autoComplete="off"
-                />
-                <p className="muted small" style={{ marginTop: 8 }}>
-                  Tokens are encrypted before storage and never returned to your browser, written to logs,
-                  or sent to an AI model.
-                </p>
-              </FlashForm>
-            </details>
+            <ShopifyConnect
+              oauthReady={oauthReady}
+              defaultShop={defaultShop}
+              hasStore={false}
+            />
           </>
         )}
       </div>

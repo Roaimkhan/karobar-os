@@ -37,12 +37,33 @@ export function shopifyOAuthConfigured(): boolean {
   return Boolean(process.env.SHOPIFY_API_KEY?.trim() && process.env.SHOPIFY_API_SECRET?.trim());
 }
 
-export function appBaseUrl(requestUrl: string, forwardedHost: string | null, forwardedProto: string | null): string {
+export function appBaseUrl(
+  requestUrl: string,
+  forwardedHost: string | null,
+  forwardedProto: string | null,
+  hostHeader: string | null = null,
+): string {
+  const reqUrl = new URL(requestUrl);
+  const LOOPBACK = /^(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(:\d+)?$/;
+
+  // Local development: the server binds 0.0.0.0, so request.url can carry the
+  // bind address rather than the host the browser typed. Prefer the Host header.
+  // Without this, redirect_uri becomes http://0.0.0.0:3000/... which Shopify
+  // rejects, and APP_URL would send a local test to the remote deployment.
+  if (LOOPBACK.test(reqUrl.host) || LOOPBACK.test(reqUrl.hostname)) {
+    const browserHost = hostHeader && !/^0\.0\.0\.0/.test(hostHeader) ? hostHeader : reqUrl.host;
+    return `http://${browserHost}`;
+  }
+
+  // Production: APP_URL is authoritative — it pins the canonical domain and must
+  // match the redirect URL registered with Shopify.
   if (process.env.APP_URL?.startsWith("http")) return process.env.APP_URL.replace(/\/$/, "");
+
   if (forwardedHost && !/^(0\.0\.0\.0|127\.0\.0\.1)/.test(forwardedHost)) {
     return `${forwardedProto === "http" ? "http" : "https"}://${forwardedHost}`;
   }
-  return new URL(requestUrl).origin;
+
+  return reqUrl.origin;
 }
 
 export async function createOAuthState(params: {

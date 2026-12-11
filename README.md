@@ -299,6 +299,50 @@ node scripts/screens-phase2.mjs   # screenshots of dashboard / intake / review
 
 ---
 
+## Connecting Shopify (popup, one click)
+
+`Connect Shopify store` opens a small popup; the merchant approves on Shopify; the
+popup closes itself and the dashboard updates. The workspace is never navigated away.
+
+Flow (all server-side checks already existed — only the mechanics are new):
+
+1. Click opens the popup **synchronously** (`window.open` before any `await`, or
+   Safari/Firefox blocks it as an unsolicited popup).
+2. The popup does a **top-level navigation** to `/api/v1/shopify/install?shop=…`.
+   It must **not** be a `fetch()`: the route 302s cross-origin to
+   `https://{shop}.myshopify.com`, and a cross-origin redirect rejects `fetch`
+   with a CORS error, leaving a blank window.
+3. `/api/v1/shopify/callback` verifies HMAC → shop must equal the state row →
+   single-use state → session → code exchange (unchanged).
+4. It then redirects to **`/shopify/complete`**, a terminal page that posts
+   `{type:"karobar:shopify", status}` to `window.opener` and closes. This page is
+   required: a plain page load has no chance to message the opener. With no
+   opener it falls back to a dashboard redirect, so it is never a dead end.
+5. The opener validates `event.origin === window.location.origin` before acting.
+   **Only a status string and the shop domain cross the boundary — never a token.**
+   The token stays in the encrypted `store_credentials` row.
+
+Setup:
+
+```bash
+# Partner Dashboard -> your app -> Configuration
+#   App URL:      https://<your-domain>
+#   Redirect URL: https://<your-domain>/api/v1/shopify/callback
+SHOPIFY_API_KEY=<client id>
+SHOPIFY_API_SECRET=<client secret>
+SHOPIFY_DEFAULT_SHOP=your-dev-store.myshopify.com   # prefills the one-click button
+```
+
+`SHOPIFY_DEFAULT_SHOP` only saves typing. It is **not** a tenancy decision: the shop
+a token is minted for comes from the OAuth state row, and the store is bound to the
+authenticated user's org.
+
+**Local development:** `appBaseUrl()` echoes the request origin on loopback and uses
+`APP_URL` everywhere else. Without that, a localhost test produces a production
+`redirect_uri` and Shopify rejects it (`0.0.0.0` bind address is also handled).
+
+---
+
 ## Production deployment
 
 | | |

@@ -18,6 +18,27 @@ import {
  */
 export const dynamic = "force-dynamic";
 
+/** Merchant-facing copy for a failed install. Never includes upstream detail. */
+function messageFor(code: string): string {
+  switch (code) {
+    case "shopify_oauth_not_configured":
+      return "Shopify OAuth is not configured on this deployment.";
+    case "invalid_shop":
+      return "That does not look like a Shopify store address. Use your-store.myshopify.com.";
+    case "unauthorized":
+    case "unauthenticated":
+      return "Your session expired. Sign in again and retry.";
+    default:
+      return "Something went wrong while starting the connection. Please try again.";
+  }
+}
+
+function escapeHtml(s: string): string {
+  return s.replace(/[&<>"']/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c] as string,
+  );
+}
+
 export async function GET(req: Request) {
   const requestId = crypto.randomUUID();
   try {
@@ -42,6 +63,7 @@ export async function GET(req: Request) {
       req.url,
       req.headers.get("x-forwarded-host"),
       req.headers.get("x-forwarded-proto"),
+      req.headers.get("host"),
     );
 
     const state = await createOAuthState({
@@ -63,6 +85,37 @@ export async function GET(req: Request) {
     });
   } catch (err) {
     const { status, body } = toPublicError(err, requestId);
-    return NextResponse.json(body, { status });
+    const code = (body as { error?: { code?: string } })?.error?.code ?? "install_error";
+    const message = messageFor(code);
+
+    // This route is a top-level navigation target for the popup, so failures must
+    // be a readable page that can report back to the opener — not raw JSON.
+    const html = `<!doctype html><html><head><meta charset="utf-8"><title>Could not connect</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+ body{font-family:ui-sans-serif,system-ui,sans-serif;background:#faf7f2;color:#4a4038;
+      display:grid;place-items:center;min-height:100vh;margin:0;padding:24px;text-align:center}
+ button{margin-top:18px;padding:10px 18px;border-radius:8px;border:1px solid #d9cfc2;
+      background:#fff;font:inherit;cursor:pointer}
+</style></head><body><div>
+ <p style="font-size:17px;margin:0 0 6px">Could not connect to Shopify</p>
+ <p style="font-size:13px;opacity:.75;margin:0">${escapeHtml(message)}</p>
+ <button onclick="window.close()">Close</button>
+</div>
+<script>
+ try {
+   if (window.opener && window.opener !== window) {
+     window.opener.postMessage(
+       { type: "karobar:shopify", status: "error", reason: ${JSON.stringify(code)} },
+       window.location.origin
+     );
+   }
+ } catch (e) {}
+</script></body></html>`;
+
+    return new Response(html, {
+      status,
+      headers: { "content-type": "text/html; charset=utf-8", "X-Request-Id": requestId },
+    });
   }
 }
