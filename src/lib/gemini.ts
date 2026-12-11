@@ -178,6 +178,15 @@ async function callGemini(
         quota,
       );
     }
+    if (res.status === 402) {
+      // Gemini API Prepay: when the billing account's balance hits zero, every key
+      // linked to it stops at once and the project does NOT fall back to free tier.
+      // "Gemini returned an error" would send the merchant debugging the wrong thing.
+      throw new GeminiError(
+        "billing_required",
+        "The Gemini API billing balance is empty, so all requests are paused until credits are added.",
+      );
+    }
     if (res.status === 503) {
       throw new GeminiError("model_unavailable", "Gemini is busy right now. Try again in a moment.");
     }
