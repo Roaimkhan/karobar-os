@@ -23,15 +23,32 @@ export { normalizeShopDomain, verifyOAuthHmac, buildHmacMessage } from "./hmac";
  *  - `expiring=1` requests an expiring offline token plus refresh token.
  */
 
-export const OAUTH_SCOPES = [
+/**
+ * Scopes are configurable because Shopify rejects an install whose requested
+ * scopes are wider than the app version's configured access — and `read_orders`
+ * is a *protected* scope that needs separate Shopify approval. Asking for it
+ * before it is granted makes the install fail with "the app may not be available
+ * for this store", which reads like a permissions problem on the merchant's side.
+ *
+ * The default is deliberately lean: everything the listing + publish loop needs,
+ * nothing more. Add `read_orders` via SHOPIFY_SCOPES only after the app has
+ * protected-customer-data access approved.
+ */
+export const DEFAULT_SCOPES = [
   "read_products",
   "write_products",
   "read_inventory",
   "write_inventory",
-  "read_orders",
   "read_publications",
   "write_publications",
-].join(",");
+];
+
+/** Scopes sent on the authorize URL. Never includes an unapproved protected scope by default. */
+export const OAUTH_SCOPES = (
+  process.env.SHOPIFY_SCOPES?.split(",").map((s) => s.trim()).filter(Boolean).length
+    ? process.env.SHOPIFY_SCOPES!.split(",").map((s) => s.trim()).filter(Boolean)
+    : DEFAULT_SCOPES
+).join(",");
 
 export function shopifyOAuthConfigured(): boolean {
   return Boolean(process.env.SHOPIFY_API_KEY?.trim() && process.env.SHOPIFY_API_SECRET?.trim());

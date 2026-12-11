@@ -363,6 +363,23 @@ well-formed but Shopify refused it. In order of likelihood:
    public app, or a second app installed on that store.
 3. The user is not an admin of that store, or lacks the install-apps permission.
 
+**`This installation link can't be used` is also Shopify.** Despite the wording,
+it is not about our URL — it is Shopify's custom-distribution gate refusing the
+install. Causes, in order:
+
+1. **The store is not in the app's custom-distribution install list.** Custom apps
+   install on one store (or the stores of one Plus org). Add the store under
+   **Distribution → Custom distribution → Select stores**, then release a version.
+2. **No app version has been released.** Configured scopes and URLs only take
+   effect on a released version.
+3. **The requested scopes are wider than the version's access.** `read_orders` is a
+   protected scope needing separate Shopify approval; requesting it early fails the
+   install. Karobar defaults to a lean scope set — override with `SHOPIFY_SCOPES`.
+4. **The installer is not the store owner.** Shopify has repeatedly required the
+   owner rather than a full-permission staff member for custom installs.
+5. A stale Shopify admin session. An incognito window that is then signed in
+   directly to the store is the most reliable reset.
+
 The dashboard always keeps the store handle **editable**, even when prefilled, so a
 wrong handle is a one-field fix rather than a dead end.
 
