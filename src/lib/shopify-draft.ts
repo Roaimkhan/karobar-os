@@ -105,7 +105,7 @@ export async function executeCreateShopifyDraftJob(params: {
 
   const { data: product } = await db
     .from("products")
-    .select("id, org_id, store_id, price_minor, currency, variants, sku, title_hint")
+    .select("id, org_id, store_id, price_minor, currency, variants, sku, title_hint, stock_quantity")
     .eq("id", payload.productId)
     .eq("org_id", job.org_id)
     .maybeSingle();
@@ -141,6 +141,10 @@ export async function executeCreateShopifyDraftJob(params: {
     ? (product.variants as Array<{ name?: string; options?: string[]; sku?: string | null; priceMinor?: number | null }>)
     : [];
 
+  // Merchant-stated stock. Shopify ignores quantity on productCreate, so this is
+  // applied to the inventory level immediately after the product exists.
+  const stock = product.stock_quantity != null ? Number(product.stock_quantity) : null;
+
   const shopifyVariants =
     variants.length > 0
       ? variants.map((v, i) => ({
@@ -149,8 +153,9 @@ export async function executeCreateShopifyDraftJob(params: {
           options: Object.fromEntries(
             (v.options ?? []).map((opt, idx) => [`Option ${idx + 1}`, opt]),
           ),
+          inventory: stock,
         }))
-      : [{ sku: product.sku, price, options: {} }];
+      : [{ sku: product.sku, price, options: {}, inventory: stock }];
 
   // Signed, time-limited URLs so Shopify can fetch the images.
   // If image generation failed, the merchant's own upload is the only picture we

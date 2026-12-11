@@ -36,6 +36,7 @@ const PRODUCT_FIELDS = /* GraphQL */ `
         sku
         price
         inventoryQuantity
+        inventoryItem { id }
       }
     }
     media(first: 20) {
@@ -70,6 +71,7 @@ function mapProduct(node: any, shopDomain: string): ShopifyProduct {
       sku: v.sku ?? null,
       price: v.price ?? null,
       inventoryQuantity: v.inventoryQuantity ?? null,
+      inventoryItem: v.inventoryItem ?? null,
     })),
     media: (node.media?.nodes ?? []).map((m: any) => ({
       id: m.id,

@@ -123,6 +123,25 @@ export async function createShopifyDraftIdempotent(params: {
       tags: [...new Set([...input.tags, marker])],
     });
 
+    // Shopify creates every variant at 0 and ignores a quantity in productCreate,
+    // so the merchant's stated stock is applied as a real inventory level here.
+    // A failure on this step must not fail the publish: the product exists and is
+    // live, and the merchant can still fix stock in the admin.
+    for (const [i, v] of input.variants.entries()) {
+      const quantity = v.inventory;
+      const variant = product.variants[i];
+      if (quantity == null || !variant?.inventoryItem) continue;
+      try {
+        await client.setInventoryLevel({
+          inventoryItemId: variant.inventoryItem.id,
+          available: quantity,
+          reason: "correction",
+        });
+      } catch {
+        /* stock is adjustable in the admin; do not lose the publish */
+      }
+    }
+
     await finishWrite(db, storeId, idempotencyKey, {
       status: "succeeded",
       gid: product.id,

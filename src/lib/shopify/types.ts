@@ -19,6 +19,8 @@ export type ShopifyVariantInput = {
   sku?: string | null;
   price?: string | null;
   options?: Record<string, string>;
+  /** Stock the merchant stated; applied as a real inventory level after create. */
+  inventory?: number | null;
   inventoryQuantity?: number | null;
 };
 
@@ -47,6 +49,7 @@ export type ShopifyProduct = {
     sku: string | null;
     price: string | null;
     inventoryQuantity: number | null;
+    inventoryItem?: { id: string } | null;
   }>;
   media: Array<{ id: string; url: string | null; status: string }>;
 };
