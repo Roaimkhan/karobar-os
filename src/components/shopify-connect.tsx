@@ -20,6 +20,8 @@ import { useRouter } from "next/navigation";
 
 const POPUP_NAME = "karobar-shopify-connect";
 const MESSAGE_TYPE = "karobar:shopify";
+const CHANNEL = "karobar:shopify";
+const STORAGE_KEY = "karobar:shopify:result";
 
 type Status = "idle" | "opening" | "waiting" | "connected" | "cancelled" | "error";
 
@@ -52,23 +54,17 @@ export function ShopifyConnect({
   }, [defaultShop, hasStore]);
 
   useEffect(() => {
-    function onMessage(event: MessageEvent) {
-      // Reject anything not from our own origin. Without this, any page that
-      // opened this window could drive our UI state.
-      // Cross-origin by design: once the popup leaves for Shopify it lives on
-      // *.myshopify.com, so it must be accepted from any origin. It carries no
-      // token — only a status string and a shop domain, both re-read from our DB
-      // on refresh — so a hostile origin gains nothing by sending one.
-      void event.origin;
-      const data = event.data;
-      if (!data || data.type !== MESSAGE_TYPE) return;
+    function handleResult(data: unknown) {
+      if (!data || typeof data !== "object") return;
+      const msg = data as { type?: string; status?: string; shop?: string | null; reason?: string };
+      if (msg.type !== MESSAGE_TYPE) return;
 
-      if (data.status === "connected") {
+      if (msg.status === "connected") {
         setStatus("connected");
-        setMessage(data.shop ? `Connected ${data.shop}.` : "Store connected.");
-        if (typeof data.shop === "string") {
+        setMessage(msg.shop ? `Connected ${msg.shop}.` : "Store connected.");
+        if (typeof msg.shop === "string") {
           try {
-            window.localStorage.setItem("karobar.shop", data.shop);
+            window.localStorage.setItem("karobar.shop", msg.shop);
           } catch {
             /* ignore */
           }
@@ -77,14 +73,49 @@ export function ShopifyConnect({
         router.refresh();
       } else {
         setStatus("error");
-        setMessage(failureCopy(data.reason));
+        setMessage(failureCopy(msg.reason));
         stopPolling();
       }
     }
 
+    function onMessage(event: MessageEvent) {
+      // Cross-origin by design: the popup sits on *.myshopify.com while it matters.
+      // It carries no token — only a status string and a shop domain, both re-read
+      // from our database on refresh — so a hostile origin gains nothing.
+      void event.origin;
+      handleResult(event.data);
+    }
+
     window.addEventListener("message", onMessage);
+
+    // Same-origin channels that survive COOP. Shopify's admin severs
+    // `window.opener`, so without these the result is silently lost and a
+    // successful connection looks like a failure until the page reloads.
+    let channel: BroadcastChannel | null = null;
+    function onChannel(event: MessageEvent) {
+      handleResult(event.data);
+    }
+    try {
+      channel = new BroadcastChannel(CHANNEL);
+      channel.onmessage = onChannel;
+    } catch {
+      /* unsupported — storage + polling still cover it */
+    }
+
+    function onStorage(e: StorageEvent) {
+      if (e.key !== STORAGE_KEY || !e.newValue) return;
+      try {
+        handleResult(JSON.parse(e.newValue));
+      } catch {
+        /* ignore malformed */
+      }
+    }
+    window.addEventListener("storage", onStorage);
+
     return () => {
       window.removeEventListener("message", onMessage);
+      window.removeEventListener("storage", onStorage);
+      if (channel) channel.close();
       stopPolling();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -162,6 +193,11 @@ export function ShopifyConnect({
           );
           return "cancelled";
         });
+
+        // The store may in fact have connected: the popup can lose its ability to
+        // report back (Shopify's COOP policy severs window.opener). Ask the server
+        // rather than trusting a missing message, and confirm on the next paint.
+        router.refresh();
       }
     }, 700);
   }
