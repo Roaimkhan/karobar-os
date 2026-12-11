@@ -21,7 +21,7 @@ const env = Object.fromEntries(
     .map((l) => [l.slice(0, l.indexOf("=")).trim(), l.slice(l.indexOf("=") + 1).trim()]),
 );
 
-const BASE = process.env.BASE_URL ?? "http://127.0.0.1:3000";
+const BASE = process.env.BASE_URL || "http://localhost:3000";
 const results = [];
 const check = (name, pass, detail = "") => {
   results.push({ name, pass });
