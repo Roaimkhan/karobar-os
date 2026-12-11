@@ -327,7 +327,9 @@ function Pill({ label, tone = 'slate' }: { label: string; tone?: 'slate' | 'indi
 }
 
 /** Variation labels, in the order the studio shots are generated. */
-const STUDIO_LABELS = ['Front angle', 'Plain surface', 'Close-up', 'Detail'];
+// index 0 is the merchant's own upload — the pipeline stages it first — so it is
+// labelled as such rather than being passed off as a generated angle.
+const STUDIO_LABELS = ['Your photo', 'Front angle', 'Plain surface', 'Close-up'];
 
 export default function AgentSurface({
   storeConnected,
@@ -586,7 +588,7 @@ export default function AgentSurface({
 
       setShopifyAdminUrl(json?.data?.admin_url ?? null);
       setUploadState('done');
-      setRunEvents((prev) => [...prev, { message: 'Uploaded to Shopify as a draft.', tone: 'ok' }]);
+      setRunEvents((prev) => [...prev, { message: 'Published to Shopify. It is live in your store.', tone: 'ok' }]);
     } catch (err) {
       setUploadError(err instanceof Error ? err.message : 'The upload did not complete.');
       setUploadState('idle');
@@ -1507,6 +1509,7 @@ export default function AgentSurface({
                     <div className="flex items-center justify-between gap-2 px-3 py-2">
                       <span className="text-[11.5px] text-slate-400">
                         {STUDIO_LABELS[activeImage] ?? `Variation ${activeImage + 1}`}
+                        <span className="text-slate-600"> · {studioImages.length - 1} generated</span>
                       </span>
                       {studioImages.length > 1 && (
                         <div className="flex items-center gap-1.5">
@@ -1545,7 +1548,7 @@ export default function AgentSurface({
                             rel="noreferrer"
                             className="flex-1 text-center rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/30 text-emerald-100 text-[12.5px] font-semibold py-2.5 transition-colors"
                           >
-                            View Shopify draft
+                            View live listing
                           </a>
                         )}
                       </div>
@@ -1557,7 +1560,7 @@ export default function AgentSurface({
                           disabled={uploadState === 'uploading'}
                           className="flex-1 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 text-white text-[13px] font-semibold py-3 shadow-[0_10px_30px_rgba(79,70,229,0.35)] transition-colors cursor-pointer"
                         >
-                          {uploadState === 'uploading' ? 'Uploading to Shopify…' : 'Upload to Shopify'}
+                          {uploadState === 'uploading' ? 'Publishing…' : 'Publish to Shopify'}
                         </button>
                         {shopifyNeedsReconnect && (
                           <Link

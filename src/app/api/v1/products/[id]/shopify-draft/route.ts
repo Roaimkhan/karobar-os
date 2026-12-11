@@ -10,7 +10,7 @@ import { createShopifyDraftForProduct } from "@/lib/products/create-shopify-draf
  *
  * The explicit "Upload to Shopify" action. It is separated from generation on
  * purpose: the merchant sees the copy and the studio images first, then decides
- * to write to their store. The product is created as a DRAFT and is never
+ * to write to their store. The product is published live to the store and is
  * published here.
  *
  * A store whose credentials need renewing is reported as `shopify_reconnect`,
@@ -42,7 +42,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
         data: {
           shopify_product_id: result.shopifyProductId,
           admin_url: result.adminUrl,
-          status: "DRAFT",
+          status: "ACTIVE",
         },
         request_id: requestId,
       },

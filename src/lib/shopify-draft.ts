@@ -173,7 +173,7 @@ export async function executeCreateShopifyDraftJob(params: {
       title: listing.title,
       descriptionHtml: listing.description_html,
       tags: listing.tags,
-      status: "DRAFT",
+      status: "ACTIVE",
       seo: { title: listing.seo_title, description: listing.seo_description },
       variants: shopifyVariants,
       mediaUrls: imageUrls,
@@ -184,7 +184,8 @@ export async function executeCreateShopifyDraftJob(params: {
   await db
     .from("products")
     .update({
-      status: "shopify_drafted",
+      status: "published",
+      published_at: new Date().toISOString(),
       shopify_product_id: result.product.id,
       shopify_handle: result.product.handle,
       shopify_admin_url: result.adminUrl,
