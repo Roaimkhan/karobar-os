@@ -79,7 +79,7 @@ export type StoreCredentialRow = {
   refresh_iv_b64: string | null;
   refresh_tag_b64: string | null;
   key_version: number;
-  auth_mode: "oauth" | "custom_token";
+  auth_mode: "oauth" | "custom_token" | "client_credentials";
   scopes: string[];
   access_token_expires_at: string | null;
   refresh_token_expires_at: string | null;

@@ -21,7 +21,7 @@ import { AppError } from "@/lib/errors";
  *     be used twice.
  */
 
-export type AuthMode = "oauth" | "custom_token";
+export type AuthMode = "oauth" | "custom_token" | "client_credentials";
 
 export type StoredCredential = {
   authMode: AuthMode;
@@ -85,6 +85,64 @@ function decryptAccessToken(row: CredentialRow): string {
  * Resolve a usable access token for a store that the caller already resolved
  * from the tenant. Refreshes transparently when an OAuth token is near expiry.
  */
+/**
+ * Merchant-organization Dev Dashboard apps.
+ *
+ * When the app lives in the store's own organization, Shopify's grant is the
+ * *client credentials* grant, not authorization code: there is no authorize URL,
+ * no install link, no callback, and no refresh token. You POST the app's client
+ * id + secret to the shop and get a token valid for ~24h (`expires_in`), which you
+ * must re-mint before it lapses.
+ *
+ * The refresh-with-single-flight path below assumes a refresh token and would
+ * dead-end with "This store's connection cannot be renewed" for these apps, so the
+ * two grants are kept explicitly separate rather than special-cased inside it.
+ */
+export async function mintClientCredentialsToken(shopDomain: string): Promise<{
+  accessToken: string;
+  accessTokenExpiresAt: string | null;
+  scopes: string[];
+}> {
+  const clientId = process.env.SHOPIFY_API_KEY;
+  const clientSecret = process.env.SHOPIFY_API_SECRET;
+  if (!clientId || !clientSecret) {
+    throw new AppError("shopify_oauth_not_configured", 503, "Shopify credentials are not configured on this server");
+  }
+
+  const res = await fetch(`https://${shopDomain}/admin/oauth/access_token`, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
+    body: new URLSearchParams({
+      grant_type: "client_credentials",
+      client_id: clientId,
+      client_secret: clientSecret,
+    }),
+    cache: "no-store",
+  });
+
+  if (!res.ok) {
+    throw new AppError(
+      "client_credentials_failed",
+      400,
+      "Shopify refused the client credentials grant. The app and store must be in the same organization.",
+    );
+  }
+
+  const payload = (await res.json()) as {
+    access_token: string;
+    scope?: string;
+    expires_in?: number;
+  };
+
+  // Read expires_in rather than assuming 24h, then refresh with margin.
+  const lifetime = payload.expires_in ?? 86_400;
+  return {
+    accessToken: payload.access_token,
+    accessTokenExpiresAt: new Date(Date.now() + lifetime * 1000).toISOString(),
+    scopes: (payload.scope ?? "").split(",").map((x) => x.trim()).filter(Boolean),
+  };
+}
+
 export async function resolveAccessToken(storeId: string): Promise<{ token: string; authMode: AuthMode }> {
   const row = await readCredentialRow(storeId);
   if (!row) throw new AppError("missing_credentials", 409, "No Shopify credentials on file for this store");
@@ -94,6 +152,31 @@ export async function resolveAccessToken(storeId: string): Promise<{ token: stri
   }
 
   const expiresAt = row.access_token_expires_at ? new Date(row.access_token_expires_at).getTime() : 0;
+
+  // Client-credentials stores have no refresh token by design — re-mint instead of
+  // entering the refresh path, which would fail with a misleading error.
+  if (row.auth_mode === "client_credentials") {
+    if (expiresAt - Date.now() > 5 * 60 * 1000) {
+      return { token: decryptAccessToken(row), authMode: "client_credentials" };
+    }
+    const store = await adminClient()
+      .from("stores")
+      .select("shop_domain")
+      .eq("id", storeId)
+      .maybeSingle();
+    if (!store.data) throw new AppError("store_not_found", 404, "Store not found");
+
+    const minted = await mintClientCredentialsToken(store.data.shop_domain);
+    await storeCredential({
+      storeId,
+      accessToken: minted.accessToken,
+      authMode: "client_credentials",
+      scopes: minted.scopes,
+      accessTokenExpiresAt: minted.accessTokenExpiresAt,
+    });
+    return { token: minted.accessToken, authMode: "client_credentials" };
+  }
+
   // Refresh 5 minutes early to avoid racing the expiry mid-request.
   const needsRefresh = !expiresAt || expiresAt - Date.now() < 5 * 60 * 1000;
 
