@@ -1,0 +1,354 @@
+import "server-only";
+
+import type {
+  ShopifyClient,
+  ShopifyInventoryLevel,
+  ShopifyProduct,
+  ShopifyProductCreateInput,
+} from "./types";
+import { ShopifyError } from "./types";
+
+/**
+ * Live Shopify Admin GraphQL adapter.
+ *
+ * Rules enforced here:
+ *  - The access token is closed over, never stored on a returned object, never
+ *    included in an error, never logged.
+ *  - Every request carries a client-generated request id for correlation.
+ *  - Rate limits (429 / THROTTLED) are surfaced as retryable ShopifyError so the
+ *    job layer can back off instead of hammering the API.
+ *  - Only the operations declared in `ShopifyClient` are reachable.
+ */
+
+const API_VERSION = process.env.SHOPIFY_API_VERSION ?? "2026-10";
+
+const PRODUCT_FIELDS = /* GraphQL */ `
+  fragment ProductCore on Product {
+    id
+    legacyResourceId
+    handle
+    title
+    status
+    onlineStoreUrl
+    variants(first: 50) {
+      nodes {
+        id
+        sku
+        price
+        inventoryQuantity
+      }
+    }
+    media(first: 20) {
+      nodes {
+        id
+        mediaContentType
+        status
+        preview {
+          image { url }
+        }
+      }
+    }
+  }
+`;
+
+type GqlResponse<T> = { data?: T; errors?: Array<{ message: string; extensions?: { code?: string } }> };
+
+function mapProduct(node: any, shopDomain: string): ShopifyProduct {
+  const legacyId = String(node.legacyResourceId ?? "");
+  const storeHandle = shopDomain.replace(/\.myshopify\.com$/, "");
+  return {
+    id: node.id,
+    legacyResourceId: legacyId,
+    handle: node.handle,
+    title: node.title,
+    status: node.status,
+    adminUrl: legacyId
+      ? `https://admin.shopify.com/store/${storeHandle}/products/${legacyId}`
+      : null,
+    variants: (node.variants?.nodes ?? []).map((v: any) => ({
+      id: v.id,
+      sku: v.sku ?? null,
+      price: v.price ?? null,
+      inventoryQuantity: v.inventoryQuantity ?? null,
+    })),
+    media: (node.media?.nodes ?? []).map((m: any) => ({
+      id: m.id,
+      url: m.preview?.image?.url ?? null,
+      status: m.status,
+    })),
+  };
+}
+
+export function createLiveShopifyClient(params: {
+  shopDomain: string;
+  accessToken: string;
+}): ShopifyClient {
+  const { shopDomain } = params;
+  const endpoint = `https://${shopDomain}/admin/api/${API_VERSION}/graphql.json`;
+
+  async function gql<T>(query: string, variables: Record<string, unknown> = {}): Promise<T> {
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Shopify-Access-Token": params.accessToken,
+        "X-Request-Id": `karobar-${Date.now().toString(36)}`,
+      },
+      body: JSON.stringify({ query, variables }),
+      // Admin calls are never cached.
+      cache: "no-store",
+    });
+
+    if (res.status === 429) {
+      throw new ShopifyError("throttled", "Shopify is rate limiting us. This will retry automatically.", {
+        retryable: true,
+      });
+    }
+    if (res.status === 401 || res.status === 403) {
+      throw new ShopifyError("unauthorized", "Shopify rejected this store's credentials. Reconnect the app.");
+    }
+    if (res.status >= 500) {
+      throw new ShopifyError("upstream_error", "Shopify had a server error. This will retry automatically.", {
+        retryable: true,
+      });
+    }
+    if (!res.ok) {
+      throw new ShopifyError("http_error", `Shopify request failed (${res.status}).`);
+    }
+
+    const json = (await res.json()) as GqlResponse<T>;
+    if (json.errors?.length) {
+      const codes = json.errors.map((e) => e.extensions?.code ?? "graphql_error").join(",");
+      const throttled = codes.includes("THROTTLED");
+      // Never interpolate GraphQL messages into client-facing text; they can
+      // include submitted field values.
+      throw new ShopifyError(throttled ? "throttled" : "graphql_error",
+        throttled ? "Shopify is rate limiting us. This will retry automatically."
+                  : "Shopify rejected the request.",
+        { retryable: throttled });
+    }
+    if (!json.data) throw new ShopifyError("empty_response", "Shopify returned no data.");
+    return json.data;
+  }
+
+  return {
+    shopDomain,
+
+    async getShop() {
+      const data = await gql<{ shop: { name: string; currencyCode: string; myshopifyDomain: string } }>(
+        `query ShopProbe { shop { name currencyCode myshopifyDomain } }`,
+      );
+      return data.shop;
+    },
+
+    async productCreate(input: ShopifyProductCreateInput) {
+      const data = await gql<{
+        productCreate: {
+          product: any;
+          userErrors: Array<{ field: string[]; message: string; code?: string }>;
+        };
+      }>(
+        /* GraphQL */ `
+          mutation ProductCreate($input: ProductInput!, $media: [CreateMediaInput!]) {
+            productCreate(input: $input, media: $media) {
+              product { ...ProductCore }
+              userErrors { field message code }
+            }
+          }
+          ${PRODUCT_FIELDS}
+        `,
+        {
+          input: {
+            title: input.title,
+            descriptionHtml: input.descriptionHtml,
+            tags: input.tags,
+            vendor: input.vendor ?? undefined,
+            productType: input.productType ?? undefined,
+            status: input.status,
+            seo: input.seo ?? undefined,
+            productOptions: buildProductOptions(input.variants),
+            variants: input.variants.map((v) => ({
+              sku: v.sku ?? undefined,
+              price: v.price ?? undefined,
+              optionValues: Object.entries(v.options ?? {}).map(([name, value]) => ({ name, value })),
+              inventoryQuantities: undefined,
+            })),
+          },
+          media: (input.mediaUrls ?? []).map((url) => ({
+            originalSource: url,
+            mediaContentType: "IMAGE",
+          })),
+        },
+      );
+
+      if (data.productCreate.userErrors?.length) {
+        const code = data.productCreate.userErrors[0]?.code ?? "user_error";
+        throw new ShopifyError(`user_${code}`, "Shopify could not create this product with the given details.");
+      }
+      if (!data.productCreate.product) {
+        throw new ShopifyError("no_product", "Shopify did not return the created product.");
+      }
+      return mapProduct(data.productCreate.product, shopDomain);
+    },
+
+    async productGet(id: string) {
+      const data = await gql<{ product: any | null }>(
+        /* GraphQL */ `
+          query ProductGet($id: ID!) { product(id: $id) { ...ProductCore } }
+          ${PRODUCT_FIELDS}
+        `,
+        { id },
+      );
+      return data.product ? mapProduct(data.product, shopDomain) : null;
+    },
+
+    async productPublish(id: string) {
+      const data = await gql<{
+        publishablePublish: { userErrors: Array<{ message: string }>; publishable: { resourcePublicationOnCurrentPublication?: { publication: { id: string } } } };
+      }>(
+        /* GraphQL */ `
+          mutation ProductPublish($id: ID!) {
+            publishablePublish(id: $id, input: [{ publicationId: "gid://shopify/Publication/1" }]) {
+              userErrors { message }
+              publishable { resourcePublicationOnCurrentPublication { publication { id } } }
+            }
+          }
+        `,
+        { id },
+      );
+      if (data.publishablePublish.userErrors?.length) {
+        throw new ShopifyError("publish_failed", "Shopify could not publish this product.");
+      }
+      const after = await this.productGet(id);
+      if (!after) throw new ShopifyError("not_found", "Product disappeared after publishing.");
+      return after;
+    },
+
+    async findProductByMarker(marker: string) {
+      const data = await gql<{ products: { nodes: any[] } }>(
+        /* GraphQL */ `
+          query FindByMarker($q: String!) {
+            products(first: 1, query: $q) { nodes { ...ProductCore } }
+          }
+          ${PRODUCT_FIELDS}
+        `,
+        { q: `tag:${marker}` },
+      );
+      const node = data.products.nodes?.[0];
+      return node ? mapProduct(node, shopDomain) : null;
+    },
+
+    async getInventoryBySku(skus: string[]) {
+      if (!skus.length) return [];
+      const data = await gql<{
+        productVariants: {
+          nodes: Array<{
+            sku: string | null;
+            inventoryQuantity: number | null;
+            inventoryItem: { id: string } | null;
+          }>;
+        };
+      }>(
+        /* GraphQL */ `
+          query InventoryBySku($q: String!) {
+            productVariants(first: 50, query: $q) {
+              nodes {
+                sku
+                inventoryQuantity
+                inventoryItem { id }
+              }
+            }
+          }
+        `,
+        { q: skus.map((s) => `sku:${s}`).join(" OR ") },
+      );
+
+      if (!skus.length) return [];
+      return (data.productVariants.nodes ?? [])
+        .filter((n) => n.sku && n.inventoryItem)
+        .map<ShopifyInventoryLevel>((n) => ({
+          inventoryItemId: n.inventoryItem!.id,
+          sku: n.sku,
+          available: n.inventoryQuantity ?? 0,
+          locationName: null,
+        }));
+    },
+
+    async setInventoryLevel({ inventoryItemId, available, reason }) {
+      const loc = await gql<{ locations: { nodes: Array<{ id: string; name: string }> } }>(
+        `query Locations { locations(first: 1) { nodes { id name } } }`,
+      );
+      const locationId = loc.locations.nodes?.[0]?.id;
+      if (!locationId) throw new ShopifyError("no_location", "No inventory location available on this store.");
+
+      const data = await gql<{
+        inventorySetQuantities: { userErrors: Array<{ message: string }> };
+      }>(
+        /* GraphQL */ `
+          mutation SetQty($input: InventorySetQuantitiesInput!) {
+            inventorySetQuantities(input: $input) {
+              userErrors { message }
+            }
+          }
+        `,
+        {
+          input: {
+            name: "available",
+            reason,
+            ignoreCompareQuantity: false,
+            quantities: [{ inventoryItemId, locationId, quantity: Math.max(0, Math.trunc(available)) }],
+          },
+        },
+      );
+      if (data.inventorySetQuantities.userErrors?.length) {
+        throw new ShopifyError("inventory_set_failed", "Shopify could not update inventory.");
+      }
+      return { available };
+    },
+
+    async createPriceRule({ title, percentageOff, startsAt, endsAt }) {
+      const data = await gql<{
+        priceRuleCreate: {
+          priceRule: { id: string; title: string } | null;
+          priceRuleUserErrors: Array<{ message: string }>;
+        };
+      }>(
+        /* GraphQL */ `
+          mutation PriceRuleCreate($priceRule: PriceRuleInput!) {
+            priceRuleCreate(priceRule: $priceRule) {
+              priceRule { id title }
+              priceRuleUserErrors { message }
+            }
+          }
+        `,
+        {
+          priceRule: {
+            title,
+            allocationMethod: "ACROSS",
+            targetType: "LINE_ITEM",
+            targetSelection: "ALL",
+            valueType: "PERCENTAGE",
+            value: -Math.abs(percentageOff),
+            customerSelection: { forAllCustomers: true },
+            startsAt,
+            endsAt: endsAt ?? undefined,
+          },
+        },
+      );
+      if (data.priceRuleCreate.priceRuleUserErrors?.length || !data.priceRuleCreate.priceRule) {
+        throw new ShopifyError("price_rule_failed", "Shopify could not create this discount.");
+      }
+      return data.priceRuleCreate.priceRule;
+    },
+  };
+}
+
+function buildProductOptions(variants: ShopifyProductCreateInput["variants"]) {
+  const names = new Set<string>();
+  variants.forEach((v) => Object.keys(v.options ?? {}).forEach((n) => names.add(n)));
+  if (!names.size) return undefined;
+  return [...names].map((name) => ({
+    name,
+    values: [...new Set(variants.map((v) => v.options?.[name]).filter(Boolean))].map((value) => ({ name: value })),
+  }));
+}
