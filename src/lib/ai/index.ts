@@ -245,13 +245,13 @@ export async function planStagedImages(params: {
             : "Material close-up",
       prompt:
         kind === "generated_angle"
-          ? "Studio product photograph, three-quarter front angle, soft diffused key light from upper left, neutral warm-grey seamless background, subtle contact shadow, 50mm lens look, product centred and fully in frame, exact same colour and material as the source photo."
+          ? "Minimalist studio product photograph on a plain seamless off-white background. The product stands alone and centred, three-quarter front angle, soft diffused studio lighting, gentle contact shadow only, no props, no text, no pattern, no gradient decoration. Clean commercial catalogue look, generous empty space around the product, exact same colour and material as the source photo."
           : kind === "generated_lifestyle"
-            ? "Product styled on a plain light-oak tabletop near a window, soft natural daylight, minimal neutral props that do not imply any unverified claim, shallow depth of field, product as the clear hero, same material and finish as source photo."
-            : "Macro detail photograph showing surface texture and craftsmanship, raking side light, plain background, no text or labels, exact same material and colour as source photo.",
+            ? "Minimalist in-use scene: the product alone on a plain neutral surface with a soft neutral backdrop and soft daylight. Uncluttered composition with plenty of empty space, no pattern, no text, no decorative props that imply an unverified claim. The product is the only hero, same material and finish as the source photo."
+            : "Minimalist macro detail of the product surface, plain neutral background, soft even lighting, no text, no labels, no pattern. Clean and quiet composition that shows texture and craftsmanship, exact same material and colour as the source photo.",
     })),
     rationale:
-      "Three neutral shots: one catalogue angle, one in-context tabletop scene, one texture close-up. No props were added that imply certifications or specifications.",
+      "Three minimal shots on plain neutral backdrops: one catalogue angle, one uncluttered in-use scene, one texture close-up. Deliberately plain aesthetic, nothing added that implies certifications or specifications.",
   };
 
   const parsed = StagedImagePlanSchema.safeParse(plan);

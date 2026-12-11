@@ -20,6 +20,7 @@ export type ListingEventName =
   | "shopify_pending"
   | "shopify_created"
   | "shopify_failed"
+  | "shopify_needs_reconnect"
   | "done"
   | "error";
 

@@ -15,6 +15,8 @@ type RotStyle = React.CSSProperties & { "--rot"?: string };
 import {
   Plus,
   Mic,
+  ChevronLeft,
+  ChevronRight,
   Search,
   LayoutGrid,
   Image as ImageIcon,
@@ -311,6 +313,22 @@ const AuraPortraitArt = () => (
 // MAIN APPLICATION COMPONENT
 // ============================================================================
 
+/** Compact fact chip. Muted by design: these state facts, they are not actions. */
+function Pill({ label, tone = 'slate' }: { label: string; tone?: 'slate' | 'indigo' | 'amber' }) {
+  const cls =
+    tone === 'indigo'
+      ? 'bg-indigo-500/12 border-indigo-400/25 text-indigo-100'
+      : tone === 'amber'
+        ? 'bg-amber-500/10 border-amber-400/25 text-amber-100'
+        : 'bg-white/[0.05] border-white/10 text-slate-300';
+  return (
+    <span className={`px-2.5 py-1 rounded-full border text-[11px] font-medium ${cls}`}>{label}</span>
+  );
+}
+
+/** Variation labels, in the order the studio shots are generated. */
+const STUDIO_LABELS = ['Front angle', 'Plain surface', 'Close-up', 'Detail'];
+
 export default function AgentSurface({
   storeConnected,
   storeNeedsRenewal,
@@ -348,8 +366,16 @@ export default function AgentSurface({
   const [turnError, setTurnError] = useState<string | null>(null);
   /** Storage path of the uploaded photo, so turns can re-read it server-side. */
   const [photoPath, setPhotoPath] = useState<string | null>(null);
+  // A turn fired while the photo is still uploading would reach the server with
+  // no photo_path, so nothing would start and the merchant would be told to
+  // attach a photo they can already see. Hold the handle and await it.
+  const pendingUploadRef = useRef<Promise<void> | null>(null);
+  // State lags behind: the handler that fired this turn captured `photoPath`
+  // before the upload finished, so read the live value from a ref.
+  const photoPathRef = useRef<string | null>(null);
   const [uploading, setUploading] = useState(false);
   const uploadReady = Boolean(attachedPhoto || photoPath);
+
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const stopTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -361,6 +387,14 @@ export default function AgentSurface({
   const [studioImages, setStudioImages] = useState<string[]>([]);
   const [createdProductId, setCreatedProductId] = useState<string | null>(null);
   const [shopifyAdminUrl, setShopifyAdminUrl] = useState<string | null>(null);
+  const [runEvents, setRunEvents] = useState<Array<{ message: string; tone: 'info' | 'ok' | 'error' }>>([]);
+  const [activeImage, setActiveImage] = useState(0);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [shopifyNeedsReconnect, setShopifyNeedsReconnect] = useState(false);
+  const [uploadState, setUploadState] = useState<'idle' | 'uploading' | 'done'>('idle');
+
+  /** The hero collapses once a turn exists; after that the composer docks. */
+  const hasConversation = chat.length > 0 || ready || Boolean(createdProductId);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Placeholders stay in plain letters: they sit in the same bar the merchant
@@ -411,6 +445,12 @@ export default function AgentSurface({
     const trimmed = text.trim();
     if (!trimmed && !attachedPhoto && !audio) return;
 
+    if (pendingUploadRef.current) {
+      setNotice('Waiting for your photo to finish uploading…');
+      await pendingUploadRef.current;
+      setNotice(null);
+    }
+
     setThinking(true);
     setTurnError(null);
     setNotice(null);
@@ -427,8 +467,8 @@ export default function AgentSurface({
           // The photo travels as a storage path when we have one, so the server
           // can enforce that it belongs to this workspace, and the pipeline can
           // attach that same object to the product it creates.
-          image_path: photoPath,
-          photo_path: photoPath,
+          image_path: photoPathRef.current,
+          photo_path: photoPathRef.current,
           image_inline_base64: null,
           audio_base64: audio?.base64 ?? null,
           audio_mime_type: audio?.mimeType ?? null,
@@ -461,24 +501,39 @@ export default function AgentSurface({
           setMissingFields(event.missing_fields ?? []);
           setReady(Boolean(event.ready_for_studio_images));
 
-          // The question is CHAT TEXT. It is never spoken, and it is shown in
-          // plain letters rather than being converted into Urdu script.
-          const agentText: string = event.ready_for_studio_images
-            ? event.auto_started
-              ? 'Price and stock noted — starting the studio images and the listing now.'
-              : 'Price and stock noted.'
-            : (event.follow_up_question_urdu ?? 'Please say that again.');
-          setChat((prev) => [...prev, { role: 'agent', text: agentText }]);
+          // Only a QUESTION goes into the feed. A completed slot needs no chat
+          // message — the summary pill updating IS the confirmation, and repeating
+          // "price and stock noted" on every turn was pure noise.
+          if (!event.ready_for_studio_images) {
+            setChat((prev) => [
+              ...prev,
+              { role: 'agent', text: event.follow_up_question_urdu ?? 'Please say that again.' },
+            ]);
+          } else if (!event.auto_started && !attachedPhoto && !photoPath) {
+            // Gate is open but no photo has been given yet, so nothing can start.
+            setChat((prev) => [...prev, { role: 'agent', text: 'Attach the product photo and I will build the listing.' }]);
+          }
           setThinking(false);
           return;
         }
 
         if (event.kind === 'progress') {
+          setThinking(false);
           setRunActive(event.event !== 'done' && event.event !== 'error');
-          setChat((prev) => [...prev, { role: 'agent', text: event.message }]);
+
+          // Progress lives in ONE compact status card, not a stack of chat
+          // bubbles: same information, far less visual noise.
+          const tone: 'info' | 'ok' | 'error' =
+            event.event === 'error' || event.event === 'images_failed'
+              ? 'error'
+              : event.event === 'done'
+                ? 'ok'
+                : 'info';
+          setRunEvents((prev) => [...prev, { message: event.message, tone }]);
 
           if (event.event === 'images_ready' && Array.isArray(event.data?.image_urls)) {
             setStudioImages(event.data.image_urls as string[]);
+            setActiveImage(0);
           }
           if (event.data?.product_id) setCreatedProductId(String(event.data.product_id));
           if (event.data?.admin_url) setShopifyAdminUrl(String(event.data.admin_url));
@@ -501,6 +556,40 @@ export default function AgentSurface({
     } finally {
       setThinking(false);
       setRunActive(false);
+    }
+  };
+
+  /**
+   * The explicit store write. The merchant sees the copy and the studio images
+   * first, then presses this — nothing reaches their store without that decision.
+   * A reconnect problem keeps every generated thing on screen.
+   */
+  const uploadToShopify = async () => {
+    if (!createdProductId) return;
+    setUploadError(null);
+    setUploadState('uploading');
+    try {
+      const res = await fetch(`/api/v1/products/${createdProductId}/shopify-draft`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const json = await res.json().catch(() => ({}));
+
+      if (json?.error?.code === 'shopify_reconnect' || res.status === 401 || res.status === 403) {
+        setShopifyNeedsReconnect(true);
+        setUploadError(json?.error?.message ?? 'Shopify needs the store reconnected.');
+        setUploadState('idle');
+        return;
+      }
+      if (!res.ok) throw new Error(json?.error?.message ?? 'The upload did not complete.');
+
+      setShopifyAdminUrl(json?.data?.admin_url ?? null);
+      setUploadState('done');
+      setRunEvents((prev) => [...prev, { message: 'Uploaded to Shopify as a draft.', tone: 'ok' }]);
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : 'The upload did not complete.');
+      setUploadState('idle');
     }
   };
 
@@ -634,6 +723,7 @@ export default function AgentSurface({
     if (file) {
       setUploading(true);
       setNotice('Uploading your photo…');
+      const job = (async () => {
       try {
         const signRes = await fetch('/api/v1/uploads/sign', {
           method: 'POST',
@@ -655,19 +745,257 @@ export default function AgentSurface({
         });
         if (!put.ok) throw new Error('The photo could not be uploaded.');
 
+        photoPathRef.current = signed.data.path;
         setPhotoPath(signed.data.path);
         setNotice('Photo uploaded. Now tell the agent the price and stock in Urdu.');
       } catch (err) {
+        photoPathRef.current = null;
         setPhotoPath(null);
         setTurnError(err instanceof Error ? err.message : 'The photo could not be uploaded.');
       } finally {
         setUploading(false);
       }
+      })();
+      pendingUploadRef.current = job;
+      void job.finally(() => {
+        if (pendingUploadRef.current === job) pendingUploadRef.current = null;
+      });
     } else {
       setNotice('Sample photo selected. Now tell the agent the price and stock.');
     }
   };
 
+
+  /**
+   * The composer, built ONCE and rendered in one of two slots.
+   *
+   * Under the hero before the first turn, docked to the bottom after that. It is
+   * the same element in both cases, so React moves it rather than remounting it —
+   * the input keeps its value, its focus and its caret across the transition.
+   */
+  const composerNode = (
+    <div className="w-full max-w-[680px] relative">
+              {/* Hidden File Input for Real Camera / Gallery Photo Upload */}
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/*"
+                onChange={handleAttachPhoto}
+                className="hidden"
+              />
+
+              <div
+                className={`w-full rounded-[28px] bg-[#1c1f2e]/95 border transition-all duration-300 px-3 sm:px-4 py-2.5 sm:py-3 flex flex-col gap-2 shadow-[0_18px_50px_rgba(0,0,0,0.65)] ${
+                  isListening
+                    ? 'border-indigo-400 ring-4 ring-indigo-500/20'
+                    : 'border-white/[0.11] focus-within:border-indigo-400/50 focus-within:ring-4 focus-within:ring-indigo-500/15'
+                }`}
+              >
+                {/* Step 1 Attached Photo Preview Chip (Appears above input when photo is attached) */}
+                {attachedPhoto && (
+                  <div className="flex items-center justify-between bg-white/[0.05] border border-white/10 rounded-2xl px-2.5 py-1.5">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="w-10 h-10 rounded-xl overflow-hidden border border-white/20 shrink-0 bg-[#251a12]">
+                        {attachedPhoto.url ? (
+                          <img
+                            src={attachedPhoto.url}
+                            alt={attachedPhoto.name}
+                            className="w-full h-full object-cover"
+                          />
+                        ) : (
+                          <PotteryArt />
+                        )}
+                      </div>
+                      <div className="text-left min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-300 bg-emerald-500/15 px-1.5 py-0.2 rounded">
+                            1. Photo Attached
+                          </span>
+                          <span className="text-[11px] text-slate-300 truncate">
+                            {attachedPhoto.name}
+                          </span>
+                        </div>
+                        <p className="text-xs text-indigo-200 mt-0.5">
+                          {isListening
+                            ? 'Speak your price and product details now...'
+                            : 'Photo attached — tap the mic to give your voice prompt'}
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setAttachedPhoto(null)}
+                      title="Remove photo"
+                      className="w-7 h-7 rounded-full hover:bg-white/10 flex items-center justify-center text-slate-400 hover:text-white shrink-0 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+
+                {/* Main Input Controls Row */}
+                <div className="w-full flex items-center gap-2 sm:gap-3">
+                  {/* Step 1: '+' Attach Product Photo Button (Triggers File Picker + Sample Demo Option) */}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!attachedPhoto) {
+                        handleAttachPhoto();
+                      } else {
+                        fileInputRef.current?.click();
+                      }
+                    }}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      fileInputRef.current?.click();
+                    }}
+                    title="1. Attach Photo First"
+                    className={`w-9 h-9 rounded-full flex items-center justify-center transition-colors shrink-0 cursor-pointer ${
+                      attachedPhoto
+                        ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/40'
+                        : 'hover:bg-white/10 text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    {attachedPhoto ? <Camera className="w-4 h-4" /> : <Plus className="w-5 h-5" />}
+                  </button>
+
+                  {/* Input Field with Rotating Placeholders */}
+                  <input
+                    type="text"
+                    value={promptText}
+                    onChange={(e) => setPromptText(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        const v = promptText;
+                        setPromptText('');
+                        void sendTurn(v);
+                      }
+                    }}
+                    placeholder={
+                      isListening
+                        ? attachedPhoto
+                          ? 'Speak price & details for this photo...'
+                          : 'Listening... speak your prompt'
+                        : attachedPhoto
+                        ? 'Speak your voice prompt for this photo...'
+                        : 'Attach a photo with (+), then give a voice prompt...'
+                    }
+                    className="flex-1 bg-transparent text-sm sm:text-[15px] text-white placeholder-slate-400 focus:outline-none min-w-0"
+                  />
+
+                  {/* Right Channel Selector Dropdown (Shopify + IG with real SVG logos) */}
+                  <div className="relative shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setChannelMenuOpen(!channelMenuOpen)}
+                      className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-full hover:bg-white/[0.07] text-xs font-medium text-slate-300 transition-colors cursor-pointer"
+                    >
+                      {selectedChannel === 'both' && (
+                        <>
+                          <ShopifyLogo className="w-4 h-4" />
+                          <InstagramLogo className="w-4 h-4" />
+                          <span className="hidden sm:inline">Auto</span>
+                        </>
+                      )}
+                      {selectedChannel === 'shopify' && (
+                        <>
+                          <ShopifyLogo className="w-4 h-4" />
+                          <span className="hidden sm:inline">Shopify</span>
+                        </>
+                      )}
+                      {selectedChannel === 'instagram' && (
+                        <>
+                          <InstagramLogo className="w-4 h-4" />
+                          <span className="hidden sm:inline">Instagram</span>
+                        </>
+                      )}
+                      <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+                    </button>
+
+                    {channelMenuOpen && (
+                      <div className="absolute right-0 bottom-12 w-56 rounded-2xl bg-[#23273a] border border-white/15 shadow-2xl p-1.5 z-40 text-left">
+                        {[
+                          {
+                            id: 'both',
+                            title: 'Auto (Shopify + IG)',
+                            sub: 'Publish to both channels',
+                            icons: (
+                              <div className="flex items-center -space-x-1">
+                                <ShopifyLogo className="w-4 h-4" />
+                                <InstagramLogo className="w-4 h-4" />
+                              </div>
+                            )
+                          },
+                          {
+                            id: 'shopify',
+                            title: 'Shopify Store Only',
+                            sub: 'Sync to Shopify catalog',
+                            icons: <ShopifyLogo className="w-4 h-4" />
+                          },
+                          {
+                            id: 'instagram',
+                            title: 'Instagram Shop & DMs',
+                            sub: 'Post & auto-reply DMs',
+                            icons: <InstagramLogo className="w-4 h-4" />
+                          }
+                        ].map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => {
+                              setSelectedChannel(opt.id);
+                              setChannelMenuOpen(false);
+                            }}
+                            className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs transition-colors cursor-pointer ${
+                              selectedChannel === opt.id
+                                ? 'bg-white/10 text-white'
+                                : 'text-slate-300 hover:bg-white/5'
+                            }`}
+                          >
+                            {opt.icons}
+                            <div>
+                              <div className="font-semibold">{opt.title}</div>
+                              <div className="text-[11px] text-slate-400">{opt.sub}</div>
+                            </div>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Step 2: Submit / Voice Mic Button */}
+                  {promptText.trim().length > 0 ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const v = promptText;
+                        setPromptText('');
+                        void sendTurn(v);
+                      }}
+                      title="Run"
+                      className="w-9 h-9 rounded-full bg-gradient-to-r from-indigo-500 to-indigo-400 text-slate-950 flex items-center justify-center shadow-md hover:scale-105 transition-transform shrink-0 cursor-pointer"
+                    >
+                      <Send className="w-4 h-4" />
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => handleVoiceToggle()}
+                      title="2. Speak Voice Prompt"
+                      className={`px-3.5 h-9 rounded-full flex items-center gap-1.5 text-xs font-bold transition-all shrink-0 cursor-pointer ${
+                        isListening
+                          ? 'bg-indigo-500 text-slate-950 animate-pulse shadow-[0_0_22px_rgba(99,102,241,0.75)]'
+                          : 'bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-200 border border-indigo-400/35'
+                      }`}
+                    >
+                      <Mic className="w-3.5 h-3.5" />
+                      <span>{isListening ? 'Listening' : 'Speak'}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+  );
 
   return (
     <div
@@ -713,7 +1041,7 @@ export default function AgentSurface({
         className="pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[560px] h-[560px] rounded-full opacity-35 blur-3xl"
         style={{
           background:
-            'radial-gradient(circle, rgba(99,102,241,0.35) 0%, rgba(255,123,114,0.12) 50%, transparent 75%)'
+            'radial-gradient(circle, rgba(99,102,241,0.35) 0%, rgba(99,102,241,0.12) 50%, transparent 75%)'
         }}
       />
 
@@ -725,20 +1053,20 @@ export default function AgentSurface({
         <div className="flex flex-col items-center gap-3.5">
           <button
             onClick={() => setActiveNav('home')}
-            title="Karobarflow • کاروبار فلو"
+            title="Karobarflow"
             className="w-9 h-9 rounded-full flex items-center justify-center bg-white/5 hover:bg-white/10 border border-white/10 transition-all cursor-pointer"
           >
-            <Sparkles className="w-4 h-4 text-[#ff8a7a]" />
+            <Sparkles className="w-4 h-4 text-indigo-300" />
           </button>
 
           <div className="w-5 h-[1px] bg-white/10 my-0.5" />
 
           {[
-            { id: 'search', icon: Search, label: 'تلاش کریں (Search)' },
-            { id: 'catalog', icon: LayoutGrid, label: 'پروڈکٹس (Products)' },
-            { id: 'media', icon: ImageIcon, label: 'تصاویر (Photos)' },
-            { id: 'orders', icon: History, label: 'آرڈرز (Orders)' },
-            { id: 'guide', icon: HelpCircle, label: 'مدد (Urdu Guide)' }
+            { id: 'search', icon: Search, label: 'Search' },
+            { id: 'catalog', icon: LayoutGrid, label: 'Products' },
+            { id: 'media', icon: ImageIcon, label: 'Photos' },
+            { id: 'orders', icon: History, label: 'Orders' },
+            { id: 'guide', icon: HelpCircle, label: 'Help' }
           ].map((item) => {
             const IconComp = item.icon;
             const isActive = activeNav === item.id;
@@ -763,13 +1091,13 @@ export default function AgentSurface({
         <div className="flex flex-col items-center gap-3">
           <Link
             href="/dashboard"
-            title="سیٹنگز (Dashboard)"
+            title="Settings"
             className="w-9 h-9 rounded-full flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/5 transition-all cursor-pointer"
           >
             <Settings className="w-[17px] h-[17px]" />
           </Link>
           <div
-            title="آپ کی دکان (Your Shop)"
+            title="Your shop"
             className="w-8 h-8 rounded-full bg-gradient-to-tr from-[#95BF47] via-[#ff8a7a] to-[#d6249f] p-[1.5px] cursor-pointer"
           >
             <div className="w-full h-full rounded-full bg-[#121526] flex items-center justify-center text-[11px] font-bold text-white">
@@ -785,7 +1113,7 @@ export default function AgentSurface({
       <header className="relative z-30 w-full flex items-center justify-between px-4 sm:pl-16 sm:pr-6 pt-3.5">
         <div className="flex items-center gap-2">
           <span className="sm:hidden w-8 h-8 rounded-full bg-white/10 flex items-center justify-center">
-            <Sparkles className="w-4 h-4 text-[#ff8a7a]" />
+            <Sparkles className="w-4 h-4 text-indigo-300" />
           </span>
           <div className="hidden md:flex items-center gap-2 px-3 py-1 rounded-full bg-white/[0.04] border border-white/[0.08] text-xs text-slate-300">
             <ShopifyLogo className="w-4 h-4" />
@@ -837,9 +1165,10 @@ export default function AgentSurface({
       {/* =====================================================================
           MAIN STAGE: LEFT FLOATING COLLAGE + CENTER HERO + RIGHT FLOATING COLLAGE
       ===================================================================== */}
-      <main className="relative z-20 flex-1 flex items-center justify-center px-4 sm:pl-16 sm:pr-6 py-4">
+      <main className={`relative z-20 flex-1 flex px-4 sm:pl-16 sm:pr-6 py-4 ${hasConversation ? 'items-start justify-center' : 'items-center justify-center'}`}>
         <div className="w-full max-w-[1380px] relative flex items-center justify-center">
           {/* ================= LEFT FLOATING CLUSTER (4 Cards + 3D Shopify Clay Sticker) ================= */}
+          {!hasConversation && (
           <div className="hidden lg:block relative w-[330px] xl:w-[370px] h-[460px] shrink-0 mr-2">
             {/* Card 1: Top-Left Tilted Product Photo Card */}
             <div
@@ -922,9 +1251,17 @@ export default function AgentSurface({
               <ShopifyClaySticker />
             </div>
           </div>
+          )}
 
-          {/* ================= CENTER HERO STAGE ================= */}
-          <div className="flex-1 max-w-[760px] flex flex-col items-center text-center z-20 px-2">
+
+          {/* ================= CENTER STAGE =================
+              Empty state: the brand hero. Once a turn exists the hero collapses
+              away and this column becomes the conversation, so the page reads
+              like a chat app instead of a landing page with a feed bolted on. */}
+          <div className={`flex-1 flex flex-col items-center z-40 px-2 ${hasConversation ? 'w-full max-w-[760px] justify-start pt-2' : 'max-w-[760px] text-center'}`}>
+            {!hasConversation && (
+              <>
+
             {/* Hero Row: Flanking Product Photos + Shopify & Instagram Logos + Urdu Brand Box */}
             <div className="flex items-center justify-center gap-2.5 sm:gap-5 mb-3">
               {/* Left Flanking Product Photo Card */}
@@ -988,11 +1325,11 @@ export default function AgentSurface({
 
             {/* Compact English Brand Accent (Small so Urdu + Logos Lead) */}
             <div className="flex items-center justify-center gap-2">
-              <span className="h-[1px] w-6 bg-gradient-to-r from-transparent to-[#ff7b72]/60" />
-              <h1 className="text-sm sm:text-base font-bold tracking-[0.18em] uppercase text-[#ff8a7a]">
+              <span className="h-[1px] w-6 bg-gradient-to-r from-transparent to-indigo-400/60" />
+              <h1 className="text-sm sm:text-base font-bold tracking-[0.18em] uppercase text-indigo-300">
                 Karobarflow
               </h1>
-              <span className="h-[1px] w-6 bg-gradient-to-l from-transparent to-[#ff7b72]/60" />
+              <span className="h-[1px] w-6 bg-gradient-to-l from-transparent to-indigo-400/60" />
             </div>
 
             {/* Simple English Subtitle */}
@@ -1015,428 +1352,11 @@ export default function AgentSurface({
               </div>
             ) : (
               <>
-                {/* Prominent Voice-First Hero Action Pill (Replaces "Explore" while keeping exact pill silhouette & obsidian aesthetic) */}
-                <div className="mt-5 mb-4 flex flex-col items-center">
-                  <button
-                    type="button"
-                    onClick={() => handleVoiceToggle()}
-                    className={`group relative inline-flex items-center gap-3 px-5 py-2.5 rounded-full transition-all duration-300 cursor-pointer ${
-                      isListening
-                        ? 'bg-gradient-to-r from-[#ff7b72] to-[#ffa69e] text-slate-950 shadow-[0_0_35px_rgba(255,123,114,0.65)] scale-105'
-                        : 'bg-[#1c2033]/95 hover:bg-[#252a42] text-white border border-[#ff7b72]/40 hover:border-[#ff7b72]/75 shadow-[0_10px_30px_rgba(255,123,114,0.18)]'
-                    }`}
-                  >
-                    {/* Live Pulse Ring around Mic */}
-                    <span className="relative flex items-center justify-center w-7 h-7 rounded-full bg-[#ff7b72]/20">
-                      <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#ff7b72] opacity-40" />
-                      <Mic
-                        className={`w-4 h-4 relative z-10 ${
-                          isListening ? 'text-slate-950' : 'text-[#ff7b72]'
-                        }`}
-                      />
-                    </span>
 
-                    {/* Voice-First Label */}
-                    <div className="flex items-center gap-2">
-                      <span
-                        className={`text-sm sm:text-[15px] font-bold ${
-                          isListening ? 'text-slate-950' : 'text-white'
-                        }`}
-                      >
-                        {isListening ? 'Listening to your voice...' : 'Speak to Run Store'}
-                      </span>
-                      <span
-                        className={`text-[11px] font-semibold px-2 py-0.5 rounded-full ${
-                          isListening
-                            ? 'bg-black/15 text-slate-950'
-                            : 'bg-white/[0.07] text-[#ffa69e]'
-                        }`}
-                      >
-                        {isListening ? 'Live' : 'Voice First'}
-                      </span>
-                    </div>
 
-                    {/* Animated Audio Equalizer Bars */}
-                    <div className="flex items-center gap-[3px] h-4 pr-0.5" aria-hidden="true">
-                      {[0, 1, 2, 3].map((bar) => (
-                        <span
-                          key={bar}
-                          style={{ animationDelay: `${bar * 0.16}s` }}
-                          className={`wave-bar w-[2.5px] h-3.5 rounded-full origin-center ${
-                            isListening ? 'bg-slate-950' : 'bg-[#ff7b72]'
-                          }`}
-                        />
-                      ))}
-                    </div>
-                  </button>
-                </div>
-
-                {/* Central Command / Prompt Bar (Photo-First -> Voice-Prompt Flow) */}
-                <div className="w-full max-w-[680px] relative">
-                  {/* Hidden File Input for Real Camera / Gallery Photo Upload */}
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    accept="image/*"
-                    onChange={handleAttachPhoto}
-                    className="hidden"
-                  />
-
-                  <div
-                    className={`w-full rounded-[28px] bg-[#1c1f2e]/95 border transition-all duration-300 px-3 sm:px-4 py-2.5 sm:py-3 flex flex-col gap-2 shadow-[0_18px_50px_rgba(0,0,0,0.65)] ${
-                      isListening
-                        ? 'border-[#ff7b72] ring-4 ring-[#ff7b72]/20'
-                        : 'border-white/[0.11] focus-within:border-indigo-400/50 focus-within:ring-4 focus-within:ring-indigo-500/15'
-                    }`}
-                  >
-                    {/* Step 1 Attached Photo Preview Chip (Appears above input when photo is attached) */}
-                    {attachedPhoto && (
-                      <div className="flex items-center justify-between bg-white/[0.05] border border-white/10 rounded-2xl px-2.5 py-1.5">
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          <div className="w-10 h-10 rounded-xl overflow-hidden border border-white/20 shrink-0 bg-[#251a12]">
-                            {attachedPhoto.url ? (
-                              <img
-                                src={attachedPhoto.url}
-                                alt={attachedPhoto.name}
-                                className="w-full h-full object-cover"
-                              />
-                            ) : (
-                              <PotteryArt />
-                            )}
-                          </div>
-                          <div className="text-left min-w-0">
-                            <div className="flex items-center gap-1.5">
-                              <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-300 bg-emerald-500/15 px-1.5 py-0.2 rounded">
-                                1. Photo Attached
-                              </span>
-                              <span className="text-[11px] text-slate-300 truncate">
-                                {attachedPhoto.name}
-                              </span>
-                            </div>
-                            <p className="text-xs text-[#ffa69e] mt-0.5">
-                              {isListening
-                                ? 'Speak your price and product details now...'
-                                : 'Photo attached — tap the mic to give your voice prompt'}
-                            </p>
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => setAttachedPhoto(null)}
-                          title="Remove photo"
-                          className="w-7 h-7 rounded-full hover:bg-white/10 flex items-center justify-center text-slate-400 hover:text-white shrink-0 cursor-pointer"
-                        >
-                          <X className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    )}
-
-                    {/* Main Input Controls Row */}
-                    <div className="w-full flex items-center gap-2 sm:gap-3">
-                      {/* Step 1: '+' Attach Product Photo Button (Triggers File Picker + Sample Demo Option) */}
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (!attachedPhoto) {
-                            handleAttachPhoto();
-                          } else {
-                            fileInputRef.current?.click();
-                          }
-                        }}
-                        onContextMenu={(e) => {
-                          e.preventDefault();
-                          fileInputRef.current?.click();
-                        }}
-                        title="1. Attach Photo First"
-                        className={`w-9 h-9 rounded-full flex items-center justify-center transition-colors shrink-0 cursor-pointer ${
-                          attachedPhoto
-                            ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/40'
-                            : 'hover:bg-white/10 text-slate-300 hover:text-white'
-                        }`}
-                      >
-                        {attachedPhoto ? <Camera className="w-4 h-4" /> : <Plus className="w-5 h-5" />}
-                      </button>
-
-                      {/* Input Field with Rotating Placeholders */}
-                      <input
-                        type="text"
-                        value={promptText}
-                        onChange={(e) => setPromptText(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') {
-                            const v = promptText;
-                            setPromptText('');
-                            void sendTurn(v);
-                          }
-                        }}
-                        placeholder={
-                          isListening
-                            ? attachedPhoto
-                              ? 'Speak price & details for this photo...'
-                              : 'Listening... speak your prompt'
-                            : attachedPhoto
-                            ? 'Speak your voice prompt for this photo...'
-                            : 'Attach a photo with (+), then give a voice prompt...'
-                        }
-                        className="flex-1 bg-transparent text-sm sm:text-[15px] text-white placeholder-slate-400 focus:outline-none min-w-0"
-                      />
-
-                      {/* Right Channel Selector Dropdown (Shopify + IG with real SVG logos) */}
-                      <div className="relative shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => setChannelMenuOpen(!channelMenuOpen)}
-                          className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-full hover:bg-white/[0.07] text-xs font-medium text-slate-300 transition-colors cursor-pointer"
-                        >
-                          {selectedChannel === 'both' && (
-                            <>
-                              <ShopifyLogo className="w-4 h-4" />
-                              <InstagramLogo className="w-4 h-4" />
-                              <span className="hidden sm:inline">Auto</span>
-                            </>
-                          )}
-                          {selectedChannel === 'shopify' && (
-                            <>
-                              <ShopifyLogo className="w-4 h-4" />
-                              <span className="hidden sm:inline">Shopify</span>
-                            </>
-                          )}
-                          {selectedChannel === 'instagram' && (
-                            <>
-                              <InstagramLogo className="w-4 h-4" />
-                              <span className="hidden sm:inline">Instagram</span>
-                            </>
-                          )}
-                          <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
-                        </button>
-
-                        {channelMenuOpen && (
-                          <div className="absolute right-0 bottom-12 w-56 rounded-2xl bg-[#23273a] border border-white/15 shadow-2xl p-1.5 z-40 text-left">
-                            {[
-                              {
-                                id: 'both',
-                                title: 'Auto (Shopify + IG)',
-                                sub: 'Publish to both channels',
-                                icons: (
-                                  <div className="flex items-center -space-x-1">
-                                    <ShopifyLogo className="w-4 h-4" />
-                                    <InstagramLogo className="w-4 h-4" />
-                                  </div>
-                                )
-                              },
-                              {
-                                id: 'shopify',
-                                title: 'Shopify Store Only',
-                                sub: 'Sync to Shopify catalog',
-                                icons: <ShopifyLogo className="w-4 h-4" />
-                              },
-                              {
-                                id: 'instagram',
-                                title: 'Instagram Shop & DMs',
-                                sub: 'Post & auto-reply DMs',
-                                icons: <InstagramLogo className="w-4 h-4" />
-                              }
-                            ].map((opt) => (
-                              <button
-                                key={opt.id}
-                                type="button"
-                                onClick={() => {
-                                  setSelectedChannel(opt.id);
-                                  setChannelMenuOpen(false);
-                                }}
-                                className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs transition-colors cursor-pointer ${
-                                  selectedChannel === opt.id
-                                    ? 'bg-white/10 text-white'
-                                    : 'text-slate-300 hover:bg-white/5'
-                                }`}
-                              >
-                                {opt.icons}
-                                <div>
-                                  <div className="font-semibold">{opt.title}</div>
-                                  <div className="text-[11px] text-slate-400">{opt.sub}</div>
-                                </div>
-                              </button>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-
-                      {/* Step 2: Submit / Voice Mic Button */}
-                      {promptText.trim().length > 0 ? (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const v = promptText;
-                            setPromptText('');
-                            void sendTurn(v);
-                          }}
-                          title="Run"
-                          className="w-9 h-9 rounded-full bg-gradient-to-r from-[#ff7b72] to-[#ffa69e] text-slate-950 flex items-center justify-center shadow-md hover:scale-105 transition-transform shrink-0 cursor-pointer"
-                        >
-                          <Send className="w-4 h-4" />
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => handleVoiceToggle()}
-                          title="2. Speak Voice Prompt"
-                          className={`px-3.5 h-9 rounded-full flex items-center gap-1.5 text-xs font-bold transition-all shrink-0 cursor-pointer ${
-                            isListening
-                              ? 'bg-[#ff7b72] text-slate-950 animate-pulse shadow-[0_0_22px_rgba(255,123,114,0.85)]'
-                              : 'bg-[#ff7b72]/15 hover:bg-[#ff7b72]/25 text-[#ffa69e] border border-[#ff7b72]/35'
-                          }`}
-                        >
-                          <Mic className="w-3.5 h-3.5" />
-                          <span>{isListening ? 'Listening' : 'Speak'}</span>
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                </div>
-
-                {/* ============================================================
-                    SLOT-FILLING CHAT + DRAFT PANEL
-                    The agent asks one short Urdu question per missing slot; the
-                    merchant answers by voice (or typing). Nothing downstream is
-                    reachable until every required slot is filled.
-                ============================================================ */}
-                {(chat.length > 0 || missingFields.length > 0 || turnError || uploadReady) && (
-                  <div className="mt-5 w-full max-w-[620px] mx-auto text-left">
-                    {uploadReady && (
-                      <div className="mb-3 flex items-center gap-2 rounded-2xl bg-emerald-400/10 border border-emerald-300/25 px-3 py-2">
-                        <ImageIcon className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
-                        <span className="text-[11.5px] text-emerald-200 truncate">
-                          {attachedPhoto?.name ?? 'photo'} attached — the agent can see it on every turn.
-                        </span>
-                      </div>
-                    )}
-
-                    {chat.length > 0 && (
-                      <div className="space-y-2 max-h-[250px] overflow-y-auto pr-1 mb-3">
-                        {chat.map((turn, i) => (
-                          <div
-                            key={i}
-                            className={
-                              turn.role === 'user'
-                                ? 'ml-auto max-w-[85%] rounded-2xl rounded-br-md bg-[#2a3050] px-3.5 py-2 text-[12.5px] text-slate-100'
-                                : 'mr-auto max-w-[90%] rounded-2xl rounded-bl-md bg-white/[0.06] border border-white/10 px-3.5 py-2 text-[12.5px] text-slate-200'
-                            }
-                          >
-                            {turn.text}
-                          </div>
-                        ))}
-                        {thinking && (
-                          <div className="mr-auto text-[11.5px] text-slate-400 px-1">Thinking…</div>
-                        )}
-                        {/* The follow-up question is the whole point of the flow, so
-                            always keep the newest turn in view. */}
-                        <div ref={chatEndRef} />
-                      </div>
-                    )}
-
-                    {(draft.price !== null || draft.inventory !== null || draft.title) && (
-                      <div className="flex flex-wrap gap-1.5 mb-3">
-                        {draft.title && (
-                          <span className="px-2 py-1 rounded-full bg-white/[0.05] border border-white/10 text-[10.5px] text-slate-300">
-                            {draft.title}
-                          </span>
-                        )}
-                        {draft.price !== null && (
-                          <span className="px-2 py-1 rounded-full bg-white/[0.05] border border-white/10 text-[10.5px] text-slate-300">
-                            Rs {draft.price.toLocaleString()}
-                          </span>
-                        )}
-                        {draft.inventory !== null && (
-                          <span className="px-2 py-1 rounded-full bg-white/[0.05] border border-white/10 text-[10.5px] text-slate-300">
-                            stock {draft.inventory}
-                          </span>
-                        )}
-                        {draft.inferred_weight && (
-                          <span className="px-2 py-1 rounded-full bg-white/[0.05] border border-white/10 text-[10.5px] text-slate-300">
-                            ~{draft.inferred_weight}
-                          </span>
-                        )}
-                        {missingFields.map((f) => (
-                          <span
-                            key={f}
-                            className="px-2 py-1 rounded-full bg-[#ff7b72]/10 border border-[#ff7b72]/30 text-[10.5px] text-[#ffa69e]"
-                          >
-                            {f} missing
-                          </span>
-                        ))}
-                      </div>
-                    )}
-
-                    {turnError && (
-                      <div className="mb-3 rounded-xl bg-[#ff7b72]/10 border border-[#ff7b72]/30 px-3 py-2 text-[11.5px] text-[#ffa69e]">
-                        {turnError}
-                      </div>
-                    )}
-
-                    {/*
-                      No button lives here any more.
-
-                      The pipeline starts on its own the moment the last required
-                      number is in, which is what the merchant expects: they said
-                      the stock, so the machine gets on with it. This area only
-                      reports what is happening, and shows the result.
-                    */}
-                    {runActive && (
-                      <div className="flex items-center gap-2 px-1 py-2 text-[11.5px] text-slate-300">
-                        <span className="w-3 h-3 rounded-full border-2 border-slate-500 border-t-transparent animate-spin" />
-                        Working on it…
-                      </div>
-                    )}
-
-                    {studioImages.length > 0 && (
-                      <div className="mb-3">
-                        <p className="text-[11px] text-slate-400 mb-1.5 px-1">
-                          Studio images ({studioImages.length})
-                        </p>
-                        <div className="flex gap-2 overflow-x-auto pb-1">
-                          {studioImages.map((src, i) => (
-                            // eslint-disable-next-line @next/next/no-img-element
-                            <img
-                              key={i}
-                              src={src}
-                              alt={`Studio image ${i + 1}`}
-                              className="h-20 w-20 rounded-xl object-cover border border-white/15 shrink-0"
-                            />
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
-                    {!ready && missingFields.length > 0 && (
-                      <p className="text-[11px] text-slate-400 px-1">
-                        {`The agent still needs the ${missingFields
-                          .map((f) => (f === 'inventory' ? 'stock count' : f))
-                          .join(' and ')} before it can start.`}
-                      </p>
-                    )}
-
-                    {ready && !runActive && createdProductId && (
-                      <div className="flex flex-wrap gap-2">
-                        <a
-                          href={`/products/${createdProductId}`}
-                          className="flex-1 text-center rounded-2xl bg-white/[0.08] hover:bg-white/[0.14] border border-white/15 text-white text-[12.5px] font-semibold py-2.5 transition-colors"
-                        >
-                          Open the product
-                        </a>
-                        {shopifyAdminUrl && (
-                          <a
-                            href={shopifyAdminUrl}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="flex-1 text-center rounded-2xl bg-[#2f7d4f]/25 hover:bg-[#2f7d4f]/40 border border-emerald-300/30 text-emerald-100 text-[12.5px] font-semibold py-2.5 transition-colors"
-                          >
-                            View Shopify draft
-                          </a>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )}
+                <div className="w-full flex justify-center mt-4">{composerNode}</div>
+              </>
+            )}
 
                 {/* Subtle 2-Step Guided Hint Pill (Photo First -> Then Voice) + Mode Toggles */}
                 <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
@@ -1448,7 +1368,7 @@ export default function AgentSurface({
                     <Camera className="w-3.5 h-3.5 text-emerald-300" />
                     <span>1. Attach Photo</span>
                     <span className="text-white/25">→</span>
-                    <Mic className="w-3.5 h-3.5 text-[#ff7b72]" />
+                    <Mic className="w-3.5 h-3.5 text-indigo-300" />
                     <span>2. Voice Prompt</span>
                   </button>
 
@@ -1472,7 +1392,7 @@ export default function AgentSurface({
                             : 'text-slate-400 hover:text-slate-200 hover:bg-white/[0.04]'
                         }`}
                       >
-                        <TabIcon className="w-3.5 h-3.5 text-[#ff7b72]" />
+                        <TabIcon className="w-3.5 h-3.5 text-indigo-300" />
                         <span>{tab.label}</span>
                       </button>
                     );
@@ -1480,9 +1400,196 @@ export default function AgentSurface({
                 </div>
               </>
             )}
+
+
+
+            {/* ============================================================
+                CONVERSATION — scrolls with the page, no inner scroll box
+            ============================================================ */}
+            {hasConversation && (
+              <div className="w-full max-w-[720px] mt-4 mb-[124px] text-left space-y-2">
+                <div className="max-h-[calc(100vh-320px)] overflow-y-auto pr-1 space-y-2">
+                  {chat.map((turn, i) => (
+                    <div
+                      key={i}
+                      className={
+                        turn.role === 'user'
+                          ? 'ml-auto w-fit max-w-[78%] rounded-2xl rounded-br-md bg-[#252a42] border border-white/[0.07] px-3.5 py-2 text-[12.5px] text-slate-100'
+                          : 'mr-auto w-fit max-w-[88%] rounded-2xl rounded-bl-md bg-white/[0.045] border border-white/[0.08] px-3.5 py-2 text-[12.5px] text-slate-300'
+                      }
+                    >
+                      {turn.text}
+                    </div>
+                  ))}
+                  {thinking && (
+                    <div className="mr-auto flex items-center gap-2 text-[11.5px] text-slate-500 px-1">
+                      <span className="w-3 h-3 rounded-full border-2 border-slate-600 border-t-transparent animate-spin" />
+                      Thinking…
+                    </div>
+                  )}
+                  <div ref={chatEndRef} />
+                </div>
+
+                {/* Slot summary: only what the merchant actually stated */}
+                {(draft.price !== null || draft.inventory !== null || draft.title) && (
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                    {draft.title && <Pill label={draft.title} />}
+                    {draft.price !== null && <Pill label={`Rs ${draft.price.toLocaleString()}`} tone="indigo" />}
+                    {draft.inventory !== null && <Pill label={`Stock ${draft.inventory}`} tone="indigo" />}
+                    {draft.inferred_weight && <Pill label={draft.inferred_weight} />}
+                    {missingFields.map((f) => (
+                      <Pill key={f} label={`${f === 'inventory' ? 'stock' : f} missing`} tone="amber" />
+                    ))}
+                  </div>
+                )}
+
+
+                {/* One compact status card for the whole run */}
+                {(runEvents.length > 0 || runActive) && (
+                  <div className="rounded-2xl border border-white/[0.08] bg-[#12141f]/80 px-3.5 py-2.5">
+                    <div className="flex items-center justify-between mb-1.5">
+                      <span className="text-[10px] font-semibold tracking-[0.12em] uppercase text-slate-500">
+                        {runActive ? 'Working' : 'Run status'}
+                      </span>
+                      {runActive && (
+                        <span className="w-3 h-3 rounded-full border-2 border-indigo-400 border-t-transparent animate-spin" />
+                      )}
+                    </div>
+                    <ul className="space-y-1">
+                      {runEvents.map((e, i) => (
+                        <li key={i} className="flex items-start gap-2 text-[11.5px] leading-snug">
+                          <span
+                            className={`mt-[5px] w-1.5 h-1.5 rounded-full shrink-0 ${
+                              e.tone === 'error' ? 'bg-rose-400' : e.tone === 'ok' ? 'bg-emerald-400' : 'bg-slate-500'
+                            }`}
+                          />
+                          <span className={e.tone === 'error' ? 'text-rose-200' : 'text-slate-300'}>{e.message}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {/* One studio card, switchable variations */}
+                {studioImages.length > 0 && (
+                  <div className="rounded-2xl border border-white/[0.08] bg-[#12141f]/80 overflow-hidden">
+                    <div className="relative bg-[#0d0f18]">
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img
+                        src={studioImages[activeImage]}
+                        alt={`Studio variation ${activeImage + 1}`}
+                        className="w-full max-h-[300px] object-contain"
+                      />
+                      {studioImages.length > 1 && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => setActiveImage((n) => (n - 1 + studioImages.length) % studioImages.length)}
+                            aria-label="Previous variation"
+                            className="absolute left-2 top-1/2 -translate-y-1/2 w-8 h-8 rounded-full bg-black/55 hover:bg-black/75 border border-white/15 text-white flex items-center justify-center transition-colors cursor-pointer"
+                          >
+                            <ChevronLeft className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setActiveImage((n) => (n + 1) % studioImages.length)}
+                            aria-label="Next variation"
+                            className="absolute right-2 top-1/2 -translate-y-1/2 w-8 h-8 rounded-full bg-black/55 hover:bg-black/75 border border-white/15 text-white flex items-center justify-center transition-colors cursor-pointer"
+                          >
+                            <ChevronRight className="w-4 h-4" />
+                          </button>
+                        </>
+                      )}
+                      <span className="absolute bottom-2 right-2 px-2 py-0.5 rounded-full bg-black/65 border border-white/15 text-[10.5px] text-slate-200">
+                        {activeImage + 1} / {studioImages.length}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 px-3 py-2">
+                      <span className="text-[11.5px] text-slate-400">
+                        {STUDIO_LABELS[activeImage] ?? `Variation ${activeImage + 1}`}
+                      </span>
+                      {studioImages.length > 1 && (
+                        <div className="flex items-center gap-1.5">
+                          {studioImages.map((_, i) => (
+                            <button
+                              key={i}
+                              type="button"
+                              onClick={() => setActiveImage(i)}
+                              aria-label={`Variation ${i + 1}`}
+                              className={`h-1.5 rounded-full transition-all cursor-pointer ${
+                                i === activeImage ? 'w-5 bg-indigo-400' : 'w-1.5 bg-white/25 hover:bg-white/40'
+                              }`}
+                            />
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* Final commit: the seller decides when the store is written */}
+                {createdProductId && !runActive && (
+                  <div className="flex flex-col gap-2 pt-1">
+                    {uploadState === 'done' ? (
+                      <div className="flex flex-wrap gap-2">
+                        <Link
+                          href={`/products/${createdProductId}`}
+                          className="flex-1 text-center rounded-xl bg-white/[0.06] hover:bg-white/[0.1] border border-white/12 text-slate-100 text-[12.5px] font-semibold py-2.5 transition-colors"
+                        >
+                          Open product
+                        </Link>
+                        {shopifyAdminUrl && (
+                          <a
+                            href={shopifyAdminUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="flex-1 text-center rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/30 text-emerald-100 text-[12.5px] font-semibold py-2.5 transition-colors"
+                          >
+                            View Shopify draft
+                          </a>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void uploadToShopify()}
+                          disabled={uploadState === 'uploading'}
+                          className="flex-1 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 text-white text-[13px] font-semibold py-3 shadow-[0_10px_30px_rgba(79,70,229,0.35)] transition-colors cursor-pointer"
+                        >
+                          {uploadState === 'uploading' ? 'Uploading to Shopify…' : 'Upload to Shopify'}
+                        </button>
+                        {shopifyNeedsReconnect && (
+                          <Link
+                            href="/dashboard"
+                            className="flex-1 text-center rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/35 text-amber-100 text-[13px] font-semibold py-3 transition-colors"
+                          >
+                            Reconnect Shopify
+                          </Link>
+                        )}
+                      </div>
+                    )}
+                    {uploadError && (
+                      <p className="text-[11.5px] text-rose-200 bg-rose-500/10 border border-rose-400/25 rounded-xl px-3 py-2">
+                        {uploadError} Your product, details and images are kept.
+                      </p>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Docked composer. One element, moved here once a turn exists, so the
+                input is never remounted and never loses focus mid-conversation. */}
+            {hasConversation && (
+              <div className="fixed inset-x-0 bottom-0 z-40 flex justify-center px-4 pb-4 pt-6 pointer-events-none bg-gradient-to-t from-[#070912] via-[#070912]/85 to-transparent">
+                <div className="w-full max-w-[680px] pointer-events-auto">{composerNode}</div>
+              </div>
+            )}
           </div>
 
           {/* ================= RIGHT FLOATING CLUSTER (4 Cards + 3D Instagram Clay Sticker) ================= */}
+          {!hasConversation && (
           <div className="hidden lg:block relative w-[330px] xl:w-[370px] h-[460px] shrink-0 ml-2">
             {/* Card 5: Top-Left Illustrated Rickshaw Delivery Card (Matches Illustrated Transit Card) */}
             <div
@@ -1515,6 +1622,7 @@ export default function AgentSurface({
                 <span className="text-[9px] font-bold text-white">Reel Ready</span>
               </div>
             </div>
+
 
             {/* Card 7: Top-Right Monochrome Analytics Grid Card (Matches B&W Grid Card in Screenshot) */}
             <div
@@ -1562,6 +1670,7 @@ export default function AgentSurface({
               <InstagramClaySticker />
             </div>
           </div>
+          )}
         </div>
       </main>
 
@@ -1574,10 +1683,10 @@ export default function AgentSurface({
           generated on this page yet, so it says what actually happened instead.
       ===================================================================== */}
       {notice && (
-        <div className="fixed inset-x-0 bottom-6 z-50 flex justify-center px-4 pointer-events-none">
+        <div className="fixed inset-x-0 bottom-40 z-50 flex justify-center px-4 pointer-events-none">
           <div className="pointer-events-auto max-w-md w-full rounded-2xl bg-[#181b2c] border border-white/15 shadow-2xl px-4 py-3 flex items-start gap-3">
-            <span className="mt-0.5 w-5 h-5 rounded-full bg-[#ff7b72]/15 flex items-center justify-center shrink-0">
-              <Sparkles className="w-3 h-3 text-[#ff8a7a]" />
+            <span className="mt-0.5 w-5 h-5 rounded-full bg-indigo-500/15 flex items-center justify-center shrink-0">
+              <Sparkles className="w-3 h-3 text-indigo-300" />
             </span>
             <p className="flex-1 text-[12.5px] leading-relaxed text-slate-200">{notice}</p>
             <button

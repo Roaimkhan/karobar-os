@@ -1,7 +1,6 @@
 import { AppError } from "@/lib/errors";
 import { generatePreviewForProduct } from "@/lib/previews";
 import { createDraftProductForTenant } from "@/lib/products/create-draft";
-import { createShopifyDraftForProduct } from "@/lib/products/create-shopify-draft";
 import type { DraftListing } from "@/lib/voice/schema";
 import type { ListingEvent } from "@/lib/voice/events";
 
@@ -118,39 +117,15 @@ export async function* runListingPipeline(params: {
     return;
   }
 
-  // --- 3. Shopify DRAFT ----------------------------------------------------
-  // Creating the product in the store is a separate, deliberate step: it stays a
-  // DRAFT in Shopify and is never published here.
-  yield { event: "shopify_pending", message: "Creating the product in Shopify as a draft…" };
-
-  try {
-    const result = await createShopifyDraftForProduct({ orgId, userId, productId });
-    yield {
-      event: "shopify_created",
-      message: "Shopify draft created. Nothing is live on your storefront yet.",
-      data: { admin_url: result.adminUrl ?? null, shopify_product_id: result.shopifyProductId },
-    };
-  } catch (err) {
-    // The product and its images still exist locally; only the store write failed.
-    // This must NOT be reported as an image failure — that is what made a store
-    // problem look like a studio problem in the chat feed.
-    failed = true;
-    yield {
-      event: "shopify_failed",
-      message:
-        err instanceof AppError
-          ? err.message
-          : "The Shopify draft could not be created. Your product and images are safe — retry from the product page.",
-      data: { product_id: productId },
-    };
-  }
-
+  // The Shopify write is deliberately NOT here: the merchant presses "Upload to
+  // Shopify" once they can see the draft and the studio images. This event just
+  // says the listing is ready for that decision.
   yield {
     event: "done",
     message: failed
-      ? "Finished with a problem above. Your product is saved — open it to retry the failed step."
-      : "All done.",
-    data: { product_id: productId, ok: !failed },
+      ? "Ready, with a problem above. Your product and details are saved."
+      : "Listing draft and studio images are ready.",
+    data: { product_id: productId, ok: !failed, ready_to_upload: !failed },
   };
 }
 

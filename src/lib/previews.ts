@@ -159,24 +159,32 @@ function describeShotFailure(failures: Array<PromiseRejectedResult>): string {
   return [...reasons].slice(0, 2).join("; ");
 }
 
+/**
+ * Minimal, plain-aesthetic studio directions.
+ *
+ * Each shot is deliberately sparse: one product, one neutral surface, soft light,
+ * nothing else in frame. Merchants read these as "clean catalogue photos", which
+ * is what a marketplace listing needs — the earlier "warm lifestyle" direction
+ * produced cluttered, prop-heavy images that looked nothing like a product page.
+ */
 const STUDIO_SHOTS = [
   {
     kind: "generated_angle" as const,
-    label: "Three-quarter studio angle",
+    label: "Front angle",
     direction:
-      "A clean commercial product photograph on a seamless light-grey studio sweep. Three-quarter front angle, soft large key light from upper left with a subtle fill, gentle contact shadow, sharp focus across the whole product, 50mm lens look, generous margins so the item is fully in frame.",
+      "Minimalist commercial product photograph. The product alone and centred on a seamless plain off-white background. Three-quarter front angle, soft diffused studio lighting, one gentle contact shadow, no props, no text, no pattern, no gradient decoration. Clean catalogue aesthetic with generous empty space and the item fully in frame.",
   },
   {
     kind: "generated_lifestyle" as const,
-    label: "In-use tabletop scene",
+    label: "Plain surface",
     direction:
-      "A warm lifestyle photograph: the product placed on a plain light-oak tabletop beside a window, soft natural daylight, a few neutral background surfaces (never props or labels that imply claims or certifications), shallow depth of field with the product as the clear hero.",
+      "Minimalist product photograph of the item alone on a plain neutral surface against a soft neutral backdrop, lit by soft daylight. Uncluttered composition, plenty of empty space, no props, no labels, no text, no background pattern. The product is the only hero in frame.",
   },
   {
     kind: "generated_detail" as const,
-    label: "Material close-up",
+    label: "Close-up",
     direction:
-      "A macro detail photograph revealing surface texture and craft: raking side light, plain neutral background, no text or labels anywhere in the frame, product filling most of the image.",
+      "Minimalist macro detail of the product surface on a plain neutral background. Soft even lighting, no raking highlights, no text, no labels, no pattern. Quiet, clean composition that shows texture and craft with the product filling the frame.",
   },
 ];
 
