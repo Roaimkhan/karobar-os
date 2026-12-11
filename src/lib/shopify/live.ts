@@ -141,16 +141,33 @@ export function createLiveShopifyClient(params: {
       return data.shop;
     },
 
+    /**
+     * Creates a product as the merchant specified it.
+     *
+     * Uses `productSet` rather than `productCreate`, because as of API 2026-10
+     * `ProductInput` no longer has a `variants` field at all — variants, option
+     * values and media are set in one declarative mutation. The previous code
+     * sent `variants` and `userErrors { code }`; both are schema errors in this
+     * version, so EVERY draft creation failed with a generic "Shopify rejected
+     * the request" before Shopify even looked at the data. Verified against the
+     * live store: `productSet` with the shapes below creates a DRAFT cleanly.
+     *
+     * `synchronous: true` makes the call return the finished product (including
+     * media processing ids) instead of an operation to poll, which is what an
+     * inline demo needs.
+     */
     async productCreate(input: ShopifyProductCreateInput) {
+      const options = buildProductOptions(input.variants);
+
       const data = await gql<{
-        productCreate: {
+        productSet: {
           product: any;
           userErrors: Array<{ field: string[]; message: string; code?: string }>;
         };
       }>(
         /* GraphQL */ `
-          mutation ProductCreate($input: ProductInput!, $media: [CreateMediaInput!]) {
-            productCreate(input: $input, media: $media) {
+          mutation ProductSet($input: ProductSetInput!) {
+            productSet(input: $input, synchronous: true) {
               product { ...ProductCore }
               userErrors { field message code }
             }
@@ -166,29 +183,49 @@ export function createLiveShopifyClient(params: {
             productType: input.productType ?? undefined,
             status: input.status,
             seo: input.seo ?? undefined,
-            productOptions: buildProductOptions(input.variants),
-            variants: input.variants.map((v) => ({
-              sku: v.sku ?? undefined,
-              price: v.price ?? undefined,
-              optionValues: Object.entries(v.options ?? {}).map(([name, value]) => ({ name, value })),
-              inventoryQuantities: undefined,
+            // Every product needs an option set before variants can exist.
+            productOptions: options,
+            variants: input.variants.map((v) => {
+              const optionValues = Object.entries(v.options ?? {}).map(([optionName, value]) => ({
+                // NOTE the direction: `name` is the VALUE, `optionName` names the
+                // option it belongs to. Reversing these yields
+                // OPTION_DOES_NOT_EXIST, which reads like a data problem.
+                name: value,
+                optionName,
+              }));
+              return {
+                price: v.price ?? undefined,
+                optionValues: optionValues.length
+                  ? optionValues
+                  : [{ name: "Default Title", optionName: "Title" }],
+                inventoryItem: v.sku ? { sku: v.sku } : undefined,
+              };
+            }),
+            // Files are set through the same mutation. `originalSource` takes a
+            // signed URL that Shopify fetches; a failed fetch surfaces per-file
+            // and does not roll the product back.
+            files: (input.mediaUrls ?? []).map((url) => ({
+              originalSource: url,
+              contentType: "IMAGE",
             })),
           },
-          media: (input.mediaUrls ?? []).map((url) => ({
-            originalSource: url,
-            mediaContentType: "IMAGE",
-          })),
         },
       );
 
-      if (data.productCreate.userErrors?.length) {
-        const code = data.productCreate.userErrors[0]?.code ?? "user_error";
-        throw new ShopifyError(`user_${code}`, "Shopify could not create this product with the given details.");
+      // Detail first: the first userError is the one that explains the failure,
+      // and dropping it is why this used to be undiagnosable.
+      if (data.productSet.userErrors?.length) {
+        const first = data.productSet.userErrors[0];
+        const where = first.field?.filter((f) => f !== "input").join(".") || "product";
+        throw new ShopifyError(
+          `user_${first.code ?? "error"}`,
+          `Shopify refused the draft at "${where}": ${first.message}`,
+        );
       }
-      if (!data.productCreate.product) {
+      if (!data.productSet.product) {
         throw new ShopifyError("no_product", "Shopify did not return the created product.");
       }
-      return mapProduct(data.productCreate.product, shopDomain);
+      return mapProduct(data.productSet.product, shopDomain);
     },
 
     async productGet(id: string) {
@@ -343,10 +380,21 @@ export function createLiveShopifyClient(params: {
   };
 }
 
+/**
+ * Builds the option set a product must declare before its variants can use it.
+ *
+ * A single-variant product still needs one option, so the Shopify convention is a
+ * "Title" option whose only value is "Default Title". Without this, `productSet`
+ * rejects every variant with OPTION_DOES_NOT_EXIST.
+ */
 function buildProductOptions(variants: ShopifyProductCreateInput["variants"]) {
   const names = new Set<string>();
   variants.forEach((v) => Object.keys(v.options ?? {}).forEach((n) => names.add(n)));
-  if (!names.size) return undefined;
+
+  if (!names.size) {
+    return [{ name: "Title", values: [{ name: "Default Title" }] }];
+  }
+
   return [...names].map((name) => ({
     name,
     values: [...new Set(variants.map((v) => v.options?.[name]).filter(Boolean))].map((value) => ({ name: value })),

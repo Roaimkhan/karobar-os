@@ -3,6 +3,7 @@ import { z } from "zod";
 
 import { requireTenant, requireStore, assertCanMutate } from "@/lib/tenancy";
 import { toPublicError, AppError } from "@/lib/errors";
+import { ShopifyError } from "@/lib/shopify/types";
 import { adminClient } from "@/lib/supabase/admin";
 import { withIdempotency } from "@/lib/idempotency";
 import { enqueueDraftJob, executeCreateShopifyDraftJob } from "@/lib/shopify-draft";
@@ -104,6 +105,17 @@ export async function POST(req: Request) {
               job_id: existingJob?.id ?? null,
               job_status: existingJob?.status ?? null,
               shopify: existingJob?.result ?? null,
+              // Tell the UI plainly when a prior attempt never produced a product,
+              // so "already approved" is not mistaken for "the draft exists".
+              execution: existingJob?.status === "succeeded"
+                ? { status: "succeeded", shopify: existingJob.result }
+                : {
+                    status: existingJob?.status === "queued" ? "queued" : "failed",
+                    error:
+                      existingJob?.status === "queued"
+                        ? "A previous attempt is still queued. It will retry on the next worker run."
+                        : "This revision was approved earlier but the Shopify draft was not created. Generate a new revision and approve it.",
+                  },
             },
             request_id: requestId,
           };
@@ -175,9 +187,24 @@ export async function POST(req: Request) {
           };
         } catch (err) {
           const code = err instanceof AppError ? err.code : "unknown";
-          const message = err instanceof AppError ? err.message : "Draft creation could not start.";
-          const terminal =
-            TERMINAL_DRAFT_CODES.has(code) || (err instanceof AppError && err.status >= 400 && err.status < 500);
+
+          // An UNTYPED error is not evidence that Shopify is busy. Defaulting it
+          // to "queued, will retry" is what told a merchant to wait when the real
+          // cause was our own rejected mutation — and nothing was ever going to
+          // retry it successfully. Only errors that explicitly say they are
+          // retryable may be called transient; everything else is reported, and
+          // the raw message is kept so it can be diagnosed.
+          const isShopifyErr = err instanceof ShopifyError;
+          const transient = isShopifyErr && err.retryable;
+
+          const message = err instanceof AppError
+            ? err.message
+            : isShopifyErr
+              ? err.message
+              : `Draft creation failed unexpectedly: ${(err as Error)?.message ?? "unknown error"}`;
+
+          // Only an explicitly retryable Shopify error stays queued.
+          const terminal = !transient;
 
           if (terminal) {
             await db.from("audit_log").insert({
