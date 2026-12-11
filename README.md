@@ -337,9 +337,34 @@ SHOPIFY_DEFAULT_SHOP=your-dev-store.myshopify.com   # prefills the one-click but
 a token is minted for comes from the OAuth state row, and the store is bound to the
 authenticated user's org.
 
-**Local development:** `appBaseUrl()` echoes the request origin on loopback and uses
-`APP_URL` everywhere else. Without that, a localhost test produces a production
-`redirect_uri` and Shopify rejects it (`0.0.0.0` bind address is also handled).
+**Host resolution in `appBaseUrl()`** — the `redirect_uri` must match the app's
+allowed redirect list exactly, so it is never derived from whatever host the request
+happened to arrive on:
+
+| Context | Base |
+| --- | --- |
+| loopback request | request origin (Host header, not the `0.0.0.0` bind address) |
+| `APP_URL` set | `APP_URL` |
+| Vercel without `APP_URL` | `VERCEL_PROJECT_PRODUCTION_URL` |
+
+Without the last row, a preview deployment bakes its own
+`karobar-abc123-…vercel.app` host into `redirect_uri`; that host is not in the
+allowed list and is not stable, so OAuth fails. Setting `APP_URL` on Vercel is
+still recommended.
+
+**`Unauthorized Access` is Shopify, not Karobar.** If the popup shows Shopify's
+own error page at `admin.shopify.com/store/…/oauth/authorize`, the authorize URL was
+well-formed but Shopify refused it. In order of likelihood:
+
+1. The merchant is not signed in to *that* store in *that* browser. Shopify links a
+   store to a login only after you sign in to it directly once.
+2. The app is a custom-distribution app installed on a different store. One custom
+   app = one store (or one Plus org). Connecting a second store needs either a
+   public app, or a second app installed on that store.
+3. The user is not an admin of that store, or lacks the install-apps permission.
+
+The dashboard always keeps the store handle **editable**, even when prefilled, so a
+wrong handle is a one-field fix rather than a dead end.
 
 ---
 

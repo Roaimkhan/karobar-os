@@ -34,6 +34,10 @@ export function verifyOAuthHmac(params: URLSearchParams, secret: string): boolea
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
+// A Shopify store handle: 1-60 chars, alphanumeric + hyphens, not ending in a
+// hyphen. Accepting the bare handle is a UX affordance only — every caller
+// appends `.myshopify.com` before using it as a host.
+const SHOP_HANDLE_RE = /^[a-z0-9][a-z0-9-]{0,58}[a-z0-9]$|^[a-z0-9]$/;
 const SHOP_RE = /^[a-z0-9][a-z0-9-]*\.myshopify\.com$/;
 
 /** Canonical shop-domain normalisation used at every entry point. */
@@ -44,5 +48,7 @@ export function normalizeShopDomain(input: string): string | null {
     .replace(/^https?:\/\//, "")
     .replace(/\/.*$/, "")
     .replace(/\.$/, "");
-  return SHOP_RE.test(cleaned) ? cleaned : null;
+  if (SHOP_RE.test(cleaned)) return cleaned;
+  if (SHOP_HANDLE_RE.test(cleaned)) return `${cleaned}.myshopify.com`;
+  return null;
 }

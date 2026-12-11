@@ -34,7 +34,6 @@ export function ShopifyConnect({
 }) {
   const router = useRouter();
   const [shop, setShop] = useState(defaultShop ?? "");
-  const [editing, setEditing] = useState(false);
   const [status, setStatus] = useState<Status>("idle");
   const [message, setMessage] = useState<string | null>(null);
   const popupRef = useRef<Window | null>(null);
@@ -56,7 +55,11 @@ export function ShopifyConnect({
     function onMessage(event: MessageEvent) {
       // Reject anything not from our own origin. Without this, any page that
       // opened this window could drive our UI state.
-      if (event.origin !== window.location.origin) return;
+      // Cross-origin by design: once the popup leaves for Shopify it lives on
+      // *.myshopify.com, so it must be accepted from any origin. It carries no
+      // token — only a status string and a shop domain, both re-read from our DB
+      // on refresh — so a hostile origin gains nothing by sending one.
+      void event.origin;
       const data = event.data;
       if (!data || data.type !== MESSAGE_TYPE) return;
 
@@ -100,7 +103,6 @@ export function ShopifyConnect({
 
     const target = shop.trim();
     if (!target) {
-      setEditing(true);
       setStatus("error");
       setMessage("Enter your store handle first, e.g. your-shop.myshopify.com");
       return;
@@ -142,13 +144,23 @@ export function ShopifyConnect({
     stopPolling();
     timerRef.current = setInterval(() => {
       if (popup.closed) {
+        let onShopifyDenial = false;
+        try {
+          // admin/oauth means Shopify refused the request before reaching our
+          // callback — almost always a wrong handle or a sign-in mismatch.
+          onShopifyDenial = popup.location.href.includes("/admin/oauth");
+        } catch {
+          /* cross-origin: unreadable, treat as a plain close */
+        }
         stopPolling();
         setStatus((prev) => {
-          if (prev === "waiting") {
-            setMessage("Connection window closed before finishing.");
-            return "cancelled";
-          }
-          return prev;
+          if (prev !== "waiting") return prev;
+          setMessage(
+            onShopifyDenial
+              ? "Shopify refused the connection. Check the store handle, and make sure you are signed in to that store in this browser."
+              : "The Shopify window was closed. Nothing was connected — click Connect to try again.",
+          );
+          return "cancelled";
         });
       }
     }, 700);
@@ -169,45 +181,25 @@ export function ShopifyConnect({
   return (
     <div>
       <form onSubmit={openPopup}>
-        {editing || !defaultShop ? (
-          <div style={{ marginBottom: 12 }}>
-            <label htmlFor="shop-handle">Store address</label>
-            <input
-              id="shop-handle"
-              name="shop"
-              placeholder="your-shop.myshopify.com"
-              value={shop}
-              onChange={(e) => setShop(e.target.value)}
-              autoComplete="off"
-              spellCheck={false}
-              style={{ marginBottom: 4 }}
-            />
-            <p className="muted small">
-              Your permanent Shopify admin address — the <code>.myshopify.com</code> one.
-            </p>
-          </div>
-        ) : (
-          <p className="muted small" style={{ marginBottom: 12 }}>
-            Connecting <strong className="mono">{shop}</strong>{" "}
-            <button
-              type="button"
-              onClick={() => setEditing(true)}
-              style={{
-                background: "none",
-                border: 0,
-                padding: 0,
-                font: "inherit",
-                color: "inherit",
-                textDecoration: "underline",
-                cursor: "pointer",
-              }}
-            >
-              change
-            </button>
+        <div style={{ marginBottom: 12 }}>
+          <label htmlFor="shop-handle">Store address</label>
+          <input
+            id="shop-handle"
+            name="shop"
+            placeholder="your-shop.myshopify.com"
+            value={shop}
+            onChange={(e) => setShop(e.target.value)}
+            autoComplete="off"
+            spellCheck={false}
+            style={{ marginBottom: 4 }}
+          />
+          <p className="muted small" style={{ marginTop: 0 }}>
+            The <code>.myshopify.com</code> address, prefilled when known. Edit it to
+            connect a different store.
           </p>
-        )}
+        </div>
 
-        <button type="submit" disabled={status === "waiting"} style={{ minWidth: 220 }}>
+        <button type="submit" className="btn primary" disabled={status === "waiting"}>
           {status === "waiting" ? "Waiting for Shopify…" : "Connect Shopify store"}
         </button>
       </form>

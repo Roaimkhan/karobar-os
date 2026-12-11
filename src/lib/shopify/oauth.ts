@@ -59,6 +59,13 @@ export function appBaseUrl(
   // match the redirect URL registered with Shopify.
   if (process.env.APP_URL?.startsWith("http")) return process.env.APP_URL.replace(/\/$/, "");
 
+  // On Vercel the request host is the *deployment* host (karobar-abc123-....vercel.app)
+  // for previews and even some production hits. Baking that into redirect_uri breaks
+  // OAuth two ways: it is not in the app's allowed redirection list, and preview
+  // deployment URLs are not stable. Pin the project's production domain instead.
+  const prodHost = process.env.VERCEL_PROJECT_PRODUCTION_URL;
+  if (process.env.VERCEL && prodHost) return `https://${prodHost}`;
+
   if (forwardedHost && !/^(0\.0\.0\.0|127\.0\.0\.1)/.test(forwardedHost)) {
     return `${forwardedProto === "http" ? "http" : "https"}://${forwardedHost}`;
   }
