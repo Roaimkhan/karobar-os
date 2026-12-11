@@ -51,3 +51,9 @@
 .agent-scope .font-urdu-ui {
   font-family: "Noto Nastaliq Urdu", "Plus Jakarta Sans", serif;
 }
+
+/* Top-chrome progress: the bar sweeps while an action is in flight. */
+@keyframes kf-sweep {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(320%); }
+}

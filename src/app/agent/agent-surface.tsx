@@ -34,7 +34,7 @@ import {
   Camera
 } from 'lucide-react';
 import ShopifyStudioCard from '@/components/shopify-studio-card';
-import { disconnectStoreAction } from '@/app/actions';
+import { useStatus } from '@/components/status-bar';
 
 // ============================================================================
 // CUSTOM SVG LOGOS & 3D-STYLE STICKERS (MATCHING REFERENCE AESTHETIC)
@@ -357,6 +357,7 @@ export default function AgentSurface({
   // --- Store connection, right from the header -------------------------------
   // Same mechanics as the dashboard card: window.open must happen synchronously
   // inside the click, then the popup is navigated to the OAuth install route.
+  const status = useStatus();
   const [storeMenuOpen, setStoreMenuOpen] = useState(false);
   /** Set when a publish came back "reconnect": show the address form, not Disconnect. */
   const [forceConnectForm, setForceConnectForm] = useState(false);
@@ -417,6 +418,7 @@ export default function AgentSurface({
       /* harmless */
     }
     setStoreBusy('connecting');
+    status.start('Waiting for Shopify to approve the connection…');
     popup.location.href = `/api/v1/shopify/install?${new URLSearchParams({ shop: target, popup: '1' }).toString()}`;
 
     const timer = setInterval(() => {
@@ -426,25 +428,36 @@ export default function AgentSurface({
       // Shopify severs window.opener, so a missing message is not a failure:
       // re-read the server state instead of guessing.
       setStoreMessage('Checking the connection…');
+      status.finish('Checking the connection', 'ok');
       router.refresh();
     }, 700);
   };
 
   const disconnectStore = async () => {
-    if (!storeId) return;
+    if (!storeId) {
+      setStoreError('No store is linked to this workspace.');
+      return;
+    }
     setStoreError(null);
     setStoreMessage(null);
     setStoreBusy('disconnecting');
+    status.start('Disconnecting your store…');
     try {
-      const fd = new FormData();
-      fd.set('storeId', storeId);
-      const result = await disconnectStoreAction({}, fd);
-      if (result?.error) throw new Error(result.error);
-      setStoreMessage(result?.ok ?? 'Store disconnected.');
+      const res = await fetch('/api/v1/stores/disconnect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ store_id: storeId }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(json?.error?.message ?? 'Could not disconnect the store.');
+      setStoreMessage('Store disconnected.');
       setStoreMenuOpen(false);
+      setForceConnectForm(false);
+      status.finish('Store disconnected', 'ok');
       router.refresh();
     } catch (err) {
       setStoreError(err instanceof Error ? err.message : 'Could not disconnect the store.');
+      status.finish('Disconnect failed', 'error');
     } finally {
       setStoreBusy('idle');
     }
@@ -725,6 +738,7 @@ export default function AgentSurface({
     if (!createdProductId) return;
     setUploadError(null);
     setUploadState('uploading');
+    status.start('Publishing to your Shopify store…');
     try {
       const res = await fetch(`/api/v1/products/${createdProductId}/shopify-draft`, {
         method: 'POST',
@@ -738,16 +752,19 @@ export default function AgentSurface({
         setShopifyNeedsReconnect(true);
         setUploadError(json?.error?.message ?? 'Shopify needs the store reconnected.');
         setUploadState('idle');
+        status.finish('Shopify needs reconnecting', 'error');
         return;
       }
       if (!res.ok) throw new Error(json?.error?.message ?? 'The upload did not complete.');
 
       setShopifyAdminUrl(json?.data?.admin_url ?? null);
       setUploadState('done');
+      status.finish('Published to Shopify', 'ok');
       setRunEvents((prev) => [...prev, { message: 'Uploaded to Shopify. Your product is live.', tone: 'ok' }]);
     } catch (err) {
       setUploadError(err instanceof Error ? err.message : 'The upload did not complete.');
       setUploadState('idle');
+      status.finish('Publish failed', 'error');
     }
   };
 
@@ -1350,10 +1367,15 @@ export default function AgentSurface({
                   <div className="mt-2.5 flex gap-2">
                     <button
                       type="button"
-                      onClick={() => { setForceConnectForm(true); setShopHandle(defaultShop ?? shopHandle); }}
-                      className="flex-1 rounded-full border border-white/12 bg-white/[0.05] hover:bg-white/[0.1] px-3 py-1.5 text-[11.5px] font-semibold text-slate-200 cursor-pointer"
+                      onClick={() => {
+                        setForceConnectForm(true);
+                        setShopHandle(defaultShop ?? shopHandle);
+                        if (oauthReady && (defaultShop || shopHandle).trim()) connectStore();
+                      }}
+                      disabled={storeBusy === 'connecting' || !oauthReady}
+                      className="flex-1 rounded-full border border-white/12 bg-white/[0.05] hover:bg-white/[0.1] px-3 py-1.5 text-[11.5px] font-semibold text-slate-200 disabled:opacity-50 cursor-pointer"
                     >
-                      Reconnect
+                      {storeBusy === 'connecting' ? 'Connecting…' : 'Reconnect'}
                     </button>
                     <button
                       type="button"

@@ -7,6 +7,7 @@ import { AppError } from "@/lib/errors";
 import { adminClient } from "@/lib/supabase/admin";
 import { shopifyConnectConfig } from "@/lib/shopify/connect-config";
 import AgentSurface from "./agent-surface";
+import { StatusProvider } from "@/components/status-bar";
 
 /**
  * /agent — the voice-first agent surface.
@@ -88,6 +89,7 @@ export default async function AgentPage() {
 
   return (
     <div className="agent-scope">
+      <StatusProvider>
       <AgentSurface
         storeConnected={storeConnected}
         storeId={storeId}
@@ -98,6 +100,7 @@ export default async function AgentPage() {
         workspaceLabel={tenantLabel}
         initialPhotoName={latestPhotoName}
       />
+      </StatusProvider>
     </div>
   );
 }
