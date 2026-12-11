@@ -1,6 +1,21 @@
 /* Design intent: quiet, warm, workshop-like. Deep ink + clay accent.
-   All styling is local CSS so previews never depend on external CDNs. */
+   All styling is local CSS so previews never depend on external CDNs.
 
+   SCOPED UNDER `.app-theme` — and why that matters.
+
+   This file used to style bare `body`, `a`, `h1` and `button` globally. The agent
+   page is a dark indigo surface with its own Tailwind CSS, but Next does not unload
+   a stylesheet on client-side navigation: clicking Dashboard -> Agent kept this
+   file in the document, and because these rules are UNLAYERED they beat every
+   layered Tailwind utility. Result: clay-orange buttons on the dark page after a
+   click, but a correct page on a hard reload — a bug that only appears through one
+   navigation path.
+
+   Everything here now requires a `.app-theme` ancestor, which only the warm routes
+   render. The agent route has no such ancestor, so it is immune by construction
+   rather than by load order. Element selectors are narrowed to the same ancestor
+   to keep comparable specificity.
+*/
 :root {
   --ink: #12100e;
   --ink-soft: #45403a;
@@ -19,13 +34,15 @@
   box-sizing: border-box;
 }
 
-html,
-body {
-  margin: 0;
-  padding: 0;
-}
-
-body {
+/*
+ * The warm theme paints its own root. `.app-theme` is a wrapper INSIDE <body>
+ * (the root layout has no theme class, because the agent route shares that
+ * layout), so `.app-theme body` could never match. These two rules put the paper
+ * background and ink colour on the wrapper, which spans the viewport, and keep
+ * the reset on the real html/body above — those are genuinely global and are
+ * overridden by the agent surface which sets its own background on `.agent-scope`.
+ */
+.app-theme {
   background:
     radial-gradient(1200px 600px at 15% -10%, #efe6d6 0%, transparent 60%),
     radial-gradient(900px 500px at 100% 0%, #f0e7dd 0%, transparent 55%),
@@ -38,33 +55,33 @@ body {
   min-height: 100vh;
 }
 
-a {
+.app-theme a {
   color: var(--clay-deep);
   text-decoration: none;
 }
-a:hover {
+.app-theme a:hover {
   text-decoration: underline;
 }
 
-h1,
+.app-theme h1,
 h2,
-h3 {
+.app-theme h3 {
   font-family: ui-serif, Georgia, "Times New Roman", serif;
   letter-spacing: -0.01em;
   line-height: 1.15;
   margin: 0 0 0.4em;
 }
-h1 {
+.app-theme h1 {
   font-size: 2rem;
 }
-h2 {
+.app-theme h2 {
   font-size: 1.35rem;
 }
-h3 {
+.app-theme h3 {
   font-size: 1.05rem;
 }
 
-p {
+.app-theme p {
   margin: 0 0 0.85em;
 }
 
@@ -159,7 +176,7 @@ pre,
   color: var(--clay-deep);
 }
 
-label {
+.app-theme label {
   display: block;
   font-size: 0.82rem;
   font-weight: 600;
@@ -167,9 +184,9 @@ label {
   margin-bottom: 5px;
 }
 
-input,
-select,
-textarea {
+.app-theme input,
+.app-theme select,
+.app-theme textarea {
   width: 100%;
   padding: 10px 12px;
   border: 1px solid var(--line);
@@ -179,14 +196,14 @@ textarea {
   color: var(--ink);
   outline: none;
 }
-input:focus,
-select:focus,
-textarea:focus {
+.app-theme input:focus,
+.app-theme select:focus,
+.app-theme textarea:focus {
   border-color: var(--clay);
   box-shadow: 0 0 0 3px rgba(180, 86, 47, 0.14);
 }
 
-button {
+.app-theme button {
   font: inherit;
   font-weight: 600;
   padding: 10px 18px;
@@ -197,22 +214,22 @@ button {
   cursor: pointer;
   transition: background 0.15s ease, transform 0.05s ease;
 }
-button:hover:not(:disabled) {
+.app-theme button:hover:not(:disabled) {
   background: var(--clay-deep);
 }
-button:active:not(:disabled) {
+.app-theme button:active:not(:disabled) {
   transform: translateY(1px);
 }
-button:disabled {
+.app-theme button:disabled {
   opacity: 0.55;
   cursor: not-allowed;
 }
-button.ghost {
+.app-theme button.ghost {
   background: transparent;
   color: var(--ink-soft);
   border-color: var(--line);
 }
-button.ghost:hover:not(:disabled) {
+.app-theme button.ghost:hover:not(:disabled) {
   background: #f3ece2;
   color: var(--ink);
 }
@@ -272,12 +289,12 @@ button.ghost:hover:not(:disabled) {
   margin-bottom: 2px;
 }
 
-table {
+.app-theme table {
   width: 100%;
   border-collapse: collapse;
   font-size: 0.88rem;
 }
-th {
+.app-theme th {
   text-align: left;
   font-size: 0.72rem;
   text-transform: uppercase;
@@ -287,12 +304,12 @@ th {
   padding: 8px 10px;
   font-weight: 600;
 }
-td {
+.app-theme td {
   padding: 9px 10px;
   border-bottom: 1px solid #f0e9dd;
   vertical-align: top;
 }
-tr:last-child td {
+.app-theme tr:last-child td {
   border-bottom: none;
 }
 

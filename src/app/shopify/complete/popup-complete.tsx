@@ -96,6 +96,7 @@ export function PopupComplete({
 
   return (
     <main
+      className="app-theme"
       style={{
         fontFamily: "ui-sans-serif, system-ui, sans-serif",
         display: "grid",

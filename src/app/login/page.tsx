@@ -21,7 +21,7 @@ export default async function LoginPage({
         : undefined;
 
   return (
-    <main className="auth-shell">
+    <main className="auth-shell app-theme">
       <div className="auth-card">
         <div style={{ marginBottom: 22 }}>
           <div className="brand" style={{ fontSize: "1.35rem" }}>

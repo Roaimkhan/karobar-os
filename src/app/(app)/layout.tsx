@@ -19,7 +19,7 @@ export default async function AppLayout({ children }: { children: React.ReactNod
   }
 
   return (
-    <>
+    <div className="app-theme">
       <header className="topbar">
         <div className="topbar-inner">
           <Link href="/dashboard" className="brand">
@@ -44,6 +44,6 @@ export default async function AppLayout({ children }: { children: React.ReactNod
         </div>
       </header>
       <div className="wrap page">{children}</div>
-    </>
+    </div>
   );
 }
