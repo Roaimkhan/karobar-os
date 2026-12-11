@@ -299,6 +299,37 @@ node scripts/screens-phase2.mjs   # screenshots of dashboard / intake / review
 
 ---
 
+## Production deployment
+
+| | |
+|---|---|
+| **Live URL** | https://karobar-os-ochre.vercel.app |
+| Repository | https://github.com/Roaimkhan/karobar-os (private) |
+| Vercel project | `prj_Aodw9GOYmYQGqXhCCgtVsTH3nWef` |
+| Supabase project | `yjzccetjjfadjbpqrdcq` |
+
+Pushes to `main` auto-deploy to production.
+
+**Git author must match a Vercel account.** Vercel Hobby blocks deployments whose
+commit author has no linked Git account ("couldn't find a Git account for the
+commit author"). Configuring `git config user.email` to the email on your GitHub
+account is the fix. Set it before your first push:
+
+```bash
+git config user.name  "Roaimkhan"
+git config user.email "roimkhan459@gmail.com"
+```
+
+**Use the stable alias, not a deployment URL.** Per-deployment URLs
+(`karobar-<hash>-...vercel.app`) are protected by Vercel Authentication and return
+a Vercel SSO page. The project alias `karobar-os-ochre.vercel.app` is public and is
+what Supabase's `site_url` points at.
+
+Environment variables live in Vercel (Project → Settings → Environment Variables).
+Service-role key, demo password and encryption key are stored as **sensitive**.
+
+---
+
 ## Known limits
 
 ### Verified against a live key (2026-12-11)
