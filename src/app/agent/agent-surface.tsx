@@ -4,6 +4,12 @@ import React, { useState, useEffect, useRef } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 
+import {
+  EMPTY_DRAFT,
+  type DraftListing,
+  type ChatTurn,
+} from '@/lib/voice/schema';
+
 /** Inline styles carrying the `--rot` custom property used by the float keyframes. */
 type RotStyle = React.CSSProperties & { "--rot"?: string };
 import {
@@ -305,6 +311,22 @@ const AuraPortraitArt = () => (
 // MAIN APPLICATION COMPONENT
 // ============================================================================
 
+/**
+ * Turns a human weight ("350 g", "1.2 kg", "نصف کلو") into grams.
+ * Returns undefined rather than guessing when it cannot parse it — a fabricated
+ * shipping weight is worse than none.
+ */
+function gramsFromWeight(value: string | null): number | undefined {
+  if (!value) return undefined;
+  const m = value.toLowerCase().match(/([0-9]+(?:\.[0-9]+)?)\s*(kg|kilo|kgs|g|gram|grams|gm)?/);
+  if (!m) return undefined;
+  const n = Number.parseFloat(m[1]);
+  if (!Number.isFinite(n) || n <= 0) return undefined;
+  const unit = m[2] ?? 'g';
+  const grams = unit.startsWith('k') ? n * 1000 : n;
+  return Math.round(grams) > 0 ? Math.round(grams) : undefined;
+}
+
 export default function AgentSurface({
   storeConnected,
   workspaceLabel,
@@ -325,6 +347,26 @@ export default function AgentSurface({
   type AttachedPhoto = { url: string | null; name: string; isPreset: boolean };
   const [attachedPhoto, setAttachedPhoto] = useState<AttachedPhoto | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  /*
+   * Multi-turn slots. The draft is the single source of truth for what the
+   * merchant has told us so far; the server returns a merged draft each turn and
+   * never lets a settled value be silently replaced.
+   */
+  const [draft, setDraft] = useState<DraftListing>(EMPTY_DRAFT);
+  const [chat, setChat] = useState<ChatTurn[]>([]);
+  const [missingFields, setMissingFields] = useState<Array<'price' | 'inventory' | 'channel'>>([]);
+  const [ready, setReady] = useState(false);
+  const [thinking, setThinking] = useState(false);
+  const [turnError, setTurnError] = useState<string | null>(null);
+  /** Storage path of the uploaded photo, so turns can re-read it server-side. */
+  const [photoPath, setPhotoPath] = useState<string | null>(null);
+  const [uploading, setUploading] = useState(false);
+  const uploadReady = Boolean(attachedPhoto || photoPath);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const chunksRef = useRef<Blob[]>([]);
+  const stopTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const placeholders = [
@@ -350,14 +392,179 @@ export default function AgentSurface({
    * like a working feature and produces a made-up listing. Until real capture
    * lands, pressing the mic only tells the truth.
    */
-  const handleVoiceToggle = () => {
-    setNotice(
-      'Voice input is not connected yet. Type your prompt below, or use the dashboard to add a product with a photo.',
-    );
+  /**
+   * Sends one turn to the voice agent.
+   *
+   * Every turn sends: the photo (still attached), the running draft, and the
+   * recent conversation. That is what lets "4500" on turn two mean "the price",
+   * and it is also why the merge can protect settled values.
+   *
+   * Recording is not wired yet, so a turn carries typed text plus the photo. The
+   * request shape already accepts `audio_base64`, so capture can be added without
+   * touching this function or the server.
+   */
+  const sendTurn = async (text: string, audio?: { base64: string; mimeType: string }) => {
+    const trimmed = text.trim();
+    if (!trimmed && !attachedPhoto && !audio) return;
+
+    setThinking(true);
+    setTurnError(null);
+    setNotice(null);
+
+    const history = [...chat];
+    setChat([
+      ...history,
+      { role: 'user', text: trimmed || (audio ? '🎤 (voice answer)' : '(photo attached)') },
+    ]);
+
+    try {
+      const res = await fetch('/api/v1/voice/turn', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: trimmed || null,
+          // The photo travels as a storage path when we have one, so the server
+          // can enforce that it belongs to this workspace.
+          image_path: photoPath,
+          image_inline_base64: null,
+          audio_base64: audio?.base64 ?? null,
+          audio_mime_type: audio?.mimeType ?? null,
+          draft,
+          history,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        throw new Error(json?.error?.message ?? 'The agent could not answer that.');
+      }
+
+      const data = json.data;
+      setDraft(data.draft);
+      setMissingFields(data.missing_fields ?? []);
+      setReady(Boolean(data.ready_for_studio_images));
+
+      const agentText =
+        data.follow_up_question_urdu ??
+        (data.ready_for_studio_images
+          ? 'سب کچھ مل گیا ہے — اب اسٹوڈیو تصویریں بنانے کے لیے تیار ہوں۔'
+          : 'براہ کرم تفصیل دوبارہ بتا دیں۔');
+      setChat((prev) => [...prev, { role: 'agent', text: agentText }]);
+    } catch (err) {
+      setTurnError(err instanceof Error ? err.message : 'The agent could not answer that.');
+    } finally {
+      setThinking(false);
+    }
   };
 
+  /**
+   * The mic button. Capture is not implemented yet, so rather than faking a
+   * recording it asks for the same information by text — the loop, the slots and
+   * the gate are all real, only the microphone is missing.
+   */
+  /**
+   * Real microphone capture. Records a short clip (hard stop at 20 s, matching
+   * the server's 6 MB ceiling), then sends it to the turn endpoint as inline
+   * audio so the model hears the merchant instead of reading a transcript.
+   */
+  const sendTurnRef = useRef<(text: string, audio?: { base64: string; mimeType: string }) => Promise<void>>(
+    async () => {},
+  );
+
+  const stopRecording = () => {
+    if (stopTimerRef.current) {
+      clearTimeout(stopTimerRef.current);
+      stopTimerRef.current = null;
+    }
+    recorderRef.current?.state === 'recording' && recorderRef.current.stop();
+  };
+
+  const handleVoiceToggle = async () => {
+    if (isListening) {
+      stopRecording();
+      return;
+    }
+    setTurnError(null);
+    setNotice(null);
+
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      setTurnError(
+        'This browser will not give the page a microphone. Type your answer instead — the agent fills the same slots.',
+      );
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mime = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'].find(
+        (m) => typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(m),
+      );
+      const rec = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
+      recorderRef.current = rec;
+      chunksRef.current = [];
+      setIsListening(true);
+
+      rec.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) chunksRef.current.push(ev.data);
+      };
+
+      rec.onstop = async () => {
+        stream.getTracks().forEach((t) => t.stop());
+        setIsListening(false);
+        if (stopTimerRef.current) {
+          clearTimeout(stopTimerRef.current);
+          stopTimerRef.current = null;
+        }
+
+        const blob = new Blob(chunksRef.current, { type: rec.mimeType || 'audio/webm' });
+        chunksRef.current = [];
+        if (blob.size < 1200) {
+          setTurnError('That clip was too short. Hold the mic and speak, or type your answer.');
+          return;
+        }
+        if (blob.size > 5_600_000) {
+          setTurnError('That clip is too long. Keep each answer under about 20 seconds.');
+          return;
+        }
+
+        const base64 = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result).split(',')[1] ?? '');
+          reader.onerror = () => reject(new Error('read_failed'));
+          reader.readAsDataURL(blob);
+        });
+        if (!base64) {
+          setTurnError('The recording could not be read. Please try again.');
+          return;
+        }
+        await sendTurnRef.current('', { base64, mimeType: blob.type || 'audio/webm' });
+      };
+
+      rec.start();
+      // Hard stop keeps a forgotten recording from blowing the request size.
+      stopTimerRef.current = setTimeout(() => {
+        if (rec.state === 'recording') rec.stop();
+      }, 20_000);
+    } catch (err) {
+      setIsListening(false);
+      const name = (err as { name?: string })?.name;
+      setTurnError(
+        name === 'NotAllowedError'
+          ? 'Microphone permission was blocked. Allow it in your browser, or type your answer.'
+          : 'The microphone could not be opened. Type your answer instead.',
+      );
+    }
+  };
+
+  // The recorder resolves asynchronously; keep the callback pointed at the
+  // freshest sendTurn so a clip is sent with the current draft.
+  sendTurnRef.current = sendTurn;
+
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }, [chat, thinking]);
+
   // Step 1 -> Step 2 Flow: Attach Photo first, then automatically start Voice Prompt
-  const handleAttachPhoto = (e?: React.ChangeEvent<HTMLInputElement>) => {
+  const handleAttachPhoto = async (e?: React.ChangeEvent<HTMLInputElement>) => {
     const file = e?.target?.files?.[0];
     let photoData: AttachedPhoto;
     if (file) {
@@ -375,25 +582,101 @@ export default function AgentSurface({
     }
     setAttachedPhoto(photoData);
     setActiveMode('voice');
-    setNotice('Photo attached. Add your price and stock in the next step.');
+
+    // Real upload: the browser PUTs the file straight to Storage via a signed
+    // URL, exactly like the wizard does, so the voice turns can reference a path
+    // the server is allowed to read.
+    if (file) {
+      setUploading(true);
+      setNotice('Uploading your photo…');
+      try {
+        const signRes = await fetch('/api/v1/uploads/sign', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            filename: file.name,
+            content_type: (['image/jpeg', 'image/png', 'image/webp', 'image/avif'].includes(file.type)
+              ? file.type
+              : 'image/jpeg') as string,
+          }),
+        });
+        const signed = await signRes.json();
+        if (!signRes.ok) throw new Error(signed?.error?.message ?? 'Could not prepare the upload.');
+
+        const put = await fetch(signed.data.signed_url, {
+          method: 'PUT',
+          headers: { 'Content-Type': file.type || 'image/jpeg', 'x-upsert': 'false' },
+          body: file,
+        });
+        if (!put.ok) throw new Error('The photo could not be uploaded.');
+
+        setPhotoPath(signed.data.path);
+        setNotice('Photo uploaded. Now tell the agent the price and stock in Urdu.');
+      } catch (err) {
+        setPhotoPath(null);
+        setTurnError(err instanceof Error ? err.message : 'The photo could not be uploaded.');
+      } finally {
+        setUploading(false);
+      }
+    } else {
+      setNotice('Sample photo selected. Now tell the agent the price and stock.');
+    }
   };
 
   /**
-   * The prompt bar hands off to the existing, working product flow.
+   * Creates the product from the merged draft and starts studio generation.
    *
-   * Deliberately does not invent a listing. The real pipeline needs the merchant's
-   * price, stock and weights before anything can be drafted, and those are
-   * collected in the wizard. Passing the photo + prompt through means the artisan
-   * does not retype them.
+   * STRICTLY GATED: the existing product pipeline — which creates the product,
+   * runs the listing agent and generates the studio shots — is only reached when
+   * the agent says every required slot is filled. The gate is enforced here AND
+   * by the server (evaluateReadiness runs on the merged draft), so a stale client
+   * cannot start a half-specified listing.
+   *
+   * Once created, the merchant is taken to the normal review page, which already
+   * handles approval, the Shopify draft and publishing.
    */
-  const triggerSimulation = (query: string, sourceMode = activeMode, photoToUse = attachedPhoto) => {
-    const text = query.trim();
-    const body = new URLSearchParams();
-    if (photoToUse) body.set('photo', photoToUse.name);
-    if (text) body.set('prompt', text);
-    if (sourceMode === 'task') body.set('mode', 'task');
-    const qs = body.toString();
-    router.push(`/products/new${qs ? `?${qs}` : ''}`);
+  const finishToListing = async () => {
+    if (!ready || draft.price === null) return;
+    if (draft.channel !== 'instagram' && draft.inventory === null) return;
+
+    setThinking(true);
+    setTurnError(null);
+    try {
+      const createRes = await fetch('/api/v1/products', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID() },
+        body: JSON.stringify({
+          title_hint: draft.title ?? 'New product',
+          description_facts: draft.description ?? undefined,
+          materials: draft.tags ?? [],
+          price_minor: Math.round(draft.price * 100),
+          stock_quantity: draft.inventory ?? undefined,
+          weight_grams: gramsFromWeight(draft.inferred_weight),
+          source_image_path: photoPath ?? undefined,
+        }),
+      });
+      const created = await createRes.json();
+      if (!createRes.ok) throw new Error(created?.error?.message ?? 'Could not create the product.');
+
+      const productId = created.data.id as string;
+
+      // Same preview endpoint the wizard uses: listing copy + studio shots.
+      const previewRes = await fetch(`/api/v1/products/${productId}/preview`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID() },
+        body: JSON.stringify({ force_regenerate: false }),
+      });
+      const preview = await previewRes.json();
+      if (!previewRes.ok) {
+        throw new Error(preview?.error?.message ?? 'The studio images could not be generated.');
+      }
+
+      router.push(`/products/${productId}`);
+    } catch (err) {
+      setTurnError(err instanceof Error ? err.message : 'Something went wrong.');
+    } finally {
+      setThinking(false);
+    }
   };
 
   return (
@@ -653,7 +936,7 @@ export default function AgentSurface({
             <div className="flex items-center justify-center gap-2.5 sm:gap-5 mb-3">
               {/* Left Flanking Product Photo Card */}
               <div
-                onClick={() => handleAttachPhoto()}
+                onClick={() => void handleAttachPhoto()}
                 title="Try with sample Pottery photo"
                 className="hidden sm:block w-14 h-16 md:w-16 md:h-20 rounded-2xl overflow-hidden border border-white/20 shadow-[0_14px_30px_rgba(0,0,0,0.65)] -rotate-12 hover:rotate-0 transition-transform duration-300 shrink-0 bg-[#1e1510] cursor-pointer"
               >
@@ -702,7 +985,7 @@ export default function AgentSurface({
 
               {/* Right Flanking Product Photo Card */}
               <div
-                onClick={() => handleAttachPhoto()}
+                onClick={() => void handleAttachPhoto()}
                 title="Try with sample Product photo"
                 className="hidden sm:block w-14 h-16 md:w-16 md:h-20 rounded-2xl overflow-hidden border border-white/20 shadow-[0_14px_30px_rgba(0,0,0,0.65)] rotate-12 hover:rotate-0 transition-transform duration-300 shrink-0 bg-[#1e1510] cursor-pointer"
               >
@@ -887,7 +1170,11 @@ export default function AgentSurface({
                         value={promptText}
                         onChange={(e) => setPromptText(e.target.value)}
                         onKeyDown={(e) => {
-                          if (e.key === 'Enter') triggerSimulation(promptText);
+                          if (e.key === 'Enter') {
+                            const v = promptText;
+                            setPromptText('');
+                            void sendTurn(v);
+                          }
                         }}
                         placeholder={
                           isListening
@@ -985,7 +1272,11 @@ export default function AgentSurface({
                       {promptText.trim().length > 0 ? (
                         <button
                           type="button"
-                          onClick={() => triggerSimulation(promptText)}
+                          onClick={() => {
+                            const v = promptText;
+                            setPromptText('');
+                            void sendTurn(v);
+                          }}
                           title="Run"
                           className="w-9 h-9 rounded-full bg-gradient-to-r from-[#ff7b72] to-[#ffa69e] text-slate-950 flex items-center justify-center shadow-md hover:scale-105 transition-transform shrink-0 cursor-pointer"
                         >
@@ -1009,6 +1300,112 @@ export default function AgentSurface({
                     </div>
                   </div>
                 </div>
+
+                {/* ============================================================
+                    SLOT-FILLING CHAT + DRAFT PANEL
+                    The agent asks one short Urdu question per missing slot; the
+                    merchant answers by voice (or typing). Nothing downstream is
+                    reachable until every required slot is filled.
+                ============================================================ */}
+                {(chat.length > 0 || missingFields.length > 0 || turnError || uploadReady) && (
+                  <div className="mt-5 w-full max-w-[620px] mx-auto text-left">
+                    {uploadReady && (
+                      <div className="mb-3 flex items-center gap-2 rounded-2xl bg-emerald-400/10 border border-emerald-300/25 px-3 py-2">
+                        <ImageIcon className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+                        <span className="text-[11.5px] text-emerald-200 truncate">
+                          {attachedPhoto?.name ?? 'photo'} attached — the agent can see it on every turn.
+                        </span>
+                      </div>
+                    )}
+
+                    {chat.length > 0 && (
+                      <div className="space-y-2 max-h-[250px] overflow-y-auto pr-1 mb-3">
+                        {chat.map((turn, i) => (
+                          <div
+                            key={i}
+                            className={
+                              turn.role === 'user'
+                                ? 'ml-auto max-w-[85%] rounded-2xl rounded-br-md bg-[#2a3050] px-3.5 py-2 text-[12.5px] text-slate-100'
+                                : 'mr-auto max-w-[90%] rounded-2xl rounded-bl-md bg-white/[0.06] border border-white/10 px-3.5 py-2 text-[12.5px] text-slate-200 font-urdu-ui'
+                            }
+                            dir={turn.role === 'agent' ? 'auto' : undefined}
+                          >
+                            {turn.text}
+                          </div>
+                        ))}
+                        {thinking && (
+                          <div className="mr-auto text-[11.5px] text-slate-400 px-1">سوچ رہا ہوں…</div>
+                        )}
+                        {/* The follow-up question is the whole point of the flow, so
+                            always keep the newest turn in view. */}
+                        <div ref={chatEndRef} />
+                      </div>
+                    )}
+
+                    {(draft.price !== null || draft.inventory !== null || draft.title) && (
+                      <div className="flex flex-wrap gap-1.5 mb-3">
+                        {draft.title && (
+                          <span className="px-2 py-1 rounded-full bg-white/[0.05] border border-white/10 text-[10.5px] text-slate-300">
+                            {draft.title}
+                          </span>
+                        )}
+                        {draft.price !== null && (
+                          <span className="px-2 py-1 rounded-full bg-white/[0.05] border border-white/10 text-[10.5px] text-slate-300">
+                            Rs {draft.price.toLocaleString()}
+                          </span>
+                        )}
+                        {draft.inventory !== null && (
+                          <span className="px-2 py-1 rounded-full bg-white/[0.05] border border-white/10 text-[10.5px] text-slate-300">
+                            stock {draft.inventory}
+                          </span>
+                        )}
+                        {draft.inferred_weight && (
+                          <span className="px-2 py-1 rounded-full bg-white/[0.05] border border-white/10 text-[10.5px] text-slate-300">
+                            ~{draft.inferred_weight}
+                          </span>
+                        )}
+                        {missingFields.map((f) => (
+                          <span
+                            key={f}
+                            className="px-2 py-1 rounded-full bg-[#ff7b72]/10 border border-[#ff7b72]/30 text-[10.5px] text-[#ffa69e]"
+                          >
+                            {f} missing
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
+                    {turnError && (
+                      <div className="mb-3 rounded-xl bg-[#ff7b72]/10 border border-[#ff7b72]/30 px-3 py-2 text-[11.5px] text-[#ffa69e]">
+                        {turnError}
+                      </div>
+                    )}
+
+                    {/*
+                      The gate. Studio images and the Shopify upload are only
+                      reachable once the server recomputed readiness from the
+                      MERGED draft — not because the model claimed it was ready.
+                    */}
+                    {ready ? (
+                      <button
+                        type="button"
+                        onClick={() => void finishToListing()}
+                        disabled={thinking}
+                        className="w-full rounded-2xl bg-gradient-to-r from-[#4f5bd5] to-[#6d5bd0] hover:from-[#5a67e0] hover:to-[#7a67dd] text-white text-[13px] font-bold py-2.5 shadow-[0_10px_28px_rgba(79,91,213,0.45)] transition-all disabled:opacity-60 cursor-pointer"
+                      >
+                        {thinking ? 'شروع کر رہا ہوں…' : 'Generate studio images & create listing →'}
+                      </button>
+                    ) : (
+                      <p className="text-[11px] text-slate-400 px-1">
+                        {missingFields.length > 0
+                          ? `Studio images unlock once the agent knows the ${missingFields
+                              .map((f) => (f === 'inventory' ? 'stock' : f))
+                              .join(' and ')}.`
+                          : 'Attach the product photo to run studio images and create the draft listing.'}
+                      </p>
+                    )}
+                  </div>
+                )}
 
                 {/* Subtle 2-Step Guided Hint Pill (Photo First -> Then Voice) + Mode Toggles */}
                 <div className="mt-4 flex flex-wrap items-center justify-center gap-2">

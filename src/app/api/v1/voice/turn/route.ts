@@ -1,0 +1,293 @@
+import { NextResponse } from "next/server";
+import { z } from "zod";
+
+import { requireTenant, assertCanMutate } from "@/lib/tenancy";
+import { toPublicError, AppError } from "@/lib/errors";
+import { adminClient } from "@/lib/supabase/admin";
+import { geminiConfigured, generateJsonConversation } from "@/lib/gemini";
+import { GEMINI_VOICE_MODEL, GeminiError } from "@/lib/gemini";
+import {
+  VoiceTurnSchema,
+  EMPTY_DRAFT,
+  mergeDraft,
+  evaluateReadiness,
+  type DraftListing,
+  type ChatTurn,
+} from "@/lib/voice/schema";
+import { VOICE_SYSTEM_PROMPT, draftBlock, historyBlock } from "@/lib/voice/prompt";
+
+/**
+ * POST /api/v1/voice/turn
+ *
+ * One turn of the Urdu voice slot-filling conversation.
+ *
+ * Stateless by design: the client sends the whole running draft and recent
+ * history each turn. That keeps the server free of per-session state (which does
+ * not survive across serverless invocations anyway) and makes every turn
+ * replayable from the request body alone.
+ *
+ * The model is treated as untrusted. Two things are decided HERE, not by it:
+ *   - the merged draft (mergeDraft never lets a settled value be overwritten)
+ *   - readiness (evaluateReadiness recomputes from the merged draft, so a model
+ *     that claims ready:true with a null price cannot open the studio-image gate)
+ */
+export const dynamic = "force-dynamic";
+export const maxDuration = 60;
+
+const MAX_CLIP_BYTES = 6 * 1024 * 1024; // ~20s of compressed speech
+
+const Body = z.object({
+  /** Product photo: storage path under this tenant, or an inline data URL. */
+  image_path: z.string().trim().max(400).nullable().default(null),
+  image_inline_base64: z.string().max(8_000_000).nullable().default(null),
+  image_mime_type: z.string().max(80).nullable().default(null),
+  /** Short recorded clip. */
+  // The 6 MB clip ceiling is enforced below with a 413 so the merchant gets a
+  // truthful "clip too long"; a zod .max() here would surface as a schema error.
+  audio_base64: z.string().nullable().default(null),
+  audio_mime_type: z.string().max(80).nullable().default(null),
+  /** Free-typed prompt, so the flow is usable without a microphone. */
+  text: z.string().trim().max(2000).nullable().default(null),
+  draft: z
+    .object({
+      channel: z.enum(["shopify", "instagram", "unknown"]).default("unknown"),
+      price: z.number().nullable().default(null),
+      inventory: z.number().nullable().default(null),
+      inferred_weight: z.string().nullable().default(null),
+      title: z.string().nullable().default(null),
+      description: z.string().nullable().default(null),
+      tags: z.array(z.string()).default([]),
+    })
+    .default(EMPTY_DRAFT),
+  history: z
+    .array(z.object({ role: z.enum(["user", "agent"]), text: z.string().max(2000) }))
+    .max(40)
+    .default([]),
+});
+
+/**
+ * Devanagari is never correct here: the merchant may speak Hindi-flavoured Urdu,
+ * but a Pakistani SMB listing must come back in Urdu script. The prompt asks for
+ * it and the model still slips, so retry once with an explicit correction.
+ */
+const DEVANAGARI = /[\u0900-\u097F]/;
+
+export async function POST(req: Request) {
+  const requestId = crypto.randomUUID();
+  try {
+    const tenant = await requireTenant();
+    assertCanMutate(tenant);
+
+    const parsed = Body.safeParse((await req.json().catch(() => null)) ?? {});
+    if (!parsed.success) {
+      throw new AppError("invalid_body", 422, parsed.error.issues[0]?.message ?? "Invalid voice turn");
+    }
+    const input = parsed.data;
+
+    if (!geminiConfigured()) {
+      throw new AppError(
+        "ai_unavailable",
+        503,
+        "The AI provider is not configured for this deployment, so voice turns cannot be processed.",
+      );
+    }
+
+    if (!input.text && !input.audio_base64 && !input.image_path && !input.image_inline_base64) {
+      throw new AppError("empty_turn", 422, "Nothing to process: send a photo, a clip, or some text.");
+    }
+
+    if (input.audio_base64) {
+      const approxBytes = Math.floor((input.audio_base64.length * 3) / 4);
+      if (approxBytes > MAX_CLIP_BYTES) {
+        throw new AppError("clip_too_large", 413, "That recording is too long. Keep clips under 20 seconds.");
+      }
+    }
+
+    // --- Resolve the photo -------------------------------------------------
+    // A storage path must live under this tenant's prefix; the client cannot
+    // point the model at another workspace's object.
+    let image: { mimeType: string; base64: string } | null = null;
+
+    if (input.image_path) {
+      if (!input.image_path.startsWith(`${tenant.orgId}/`)) {
+        throw new AppError("invalid_image_path", 422, "That photo does not belong to this workspace.");
+      }
+      const db = adminClient();
+      const { data: blob, error } = await db.storage.from("product-media").download(input.image_path);
+      if (error || !blob) {
+        throw new AppError("image_missing", 422, "That photo could not be loaded. Re-upload it and try again.");
+      }
+      const buf = Buffer.from(await blob.arrayBuffer());
+      image = {
+        mimeType: blob.type || "image/jpeg",
+        base64: buf.toString("base64"),
+      };
+    } else if (input.image_inline_base64) {
+      image = {
+        mimeType: input.image_mime_type || "image/jpeg",
+        base64: input.image_inline_base64,
+      };
+    }
+
+    // --- Build the multi-turn request -------------------------------------
+    const history: ChatTurn[] = input.history;
+
+    const userParts: Array<{ text: string } | { mimeType: string; base64: string }> = [
+      { text: `${draftBlock(input.draft as DraftListing)}\n\n${historyBlock(history)}` },
+    ];
+
+    // The photo is re-attached every turn so the model keeps looking at the same
+    // product while the merchant answers follow-up questions about it.
+    if (image) userParts.push(image);
+
+    if (input.audio_base64) {
+      userParts.push({
+        mimeType: input.audio_mime_type || "audio/webm",
+        base64: input.audio_base64,
+      });
+      userParts.push({ text: "The audio clip above is the merchant speaking this turn." });
+    }
+
+    if (input.text) {
+      userParts.push({ text: `The merchant typed this turn:\n${input.text}` });
+    }
+
+    const ask = async (parts: typeof userParts) => {
+      const out = await generateJsonConversation({
+        model: GEMINI_VOICE_MODEL,
+        system: VOICE_SYSTEM_PROMPT,
+        turns: [{ role: "user", parts }],
+      });
+      // --- Validate, then decide -------------------------------------------
+      let raw: unknown;
+      try {
+        raw = JSON.parse(stripFences(out.text));
+      } catch {
+        throw new AppError("voice_schema_rejected", 422, "The agent returned an unreadable answer. Try again.");
+      }
+      const parsed = VoiceTurnSchema.safeParse(raw);
+      if (!parsed.success) {
+        throw new AppError(
+          "voice_schema_rejected",
+          422,
+          "The agent returned an answer in the wrong shape. Try again, or add the missing detail by typing it.",
+        );
+      }
+      return { parsed, model: out.model };
+    };
+
+    let { parsed: turn, model } = await ask(userParts);
+
+    // Urdu-script guard: one corrective retry, then keep a clean fallback so the
+    // merchant never sees Devanagari on a Pakistani listing.
+    if (DEVANAGARI.test(turn.data.follow_up_question_urdu ?? "") || DEVANAGARI.test(turn.data.transcript ?? "")) {
+      try {
+        const retry = await ask([
+          ...userParts,
+          {
+            text: "Rewrite your previous answer. Any Urdu MUST be Urdu script (ا ب پ ت). Devanagari (क ख ग) is forbidden — you used it. Keep the same JSON shape and the same extracted values.",
+          },
+        ]);
+        if (
+          !DEVANAGARI.test(retry.parsed.data.follow_up_question_urdu ?? "") &&
+          !DEVANAGARI.test(retry.parsed.data.transcript ?? "")
+        ) {
+          turn = retry.parsed;
+          model = retry.model;
+        }
+      } catch {
+        // Keep the first answer; the fallback question below is clean Urdu.
+      }
+    }
+
+    // Conflict handling: a differing value for an already-settled field is only
+    // applied when the merchant explicitly corrects it. We detect that from the
+    // transcript rather than trusting the model's own judgement.
+    const allowOverwrite = looksLikeCorrection(input.text ?? turn.data.transcript);
+
+    const { draft, conflicts } = mergeDraft(input.draft as DraftListing, turn.data, { allowOverwrite });
+    const { missing, ready } = evaluateReadiness(draft);
+
+    const modelQuestion = turn.data.follow_up_question_urdu ?? "";
+    const followUp = ready
+      ? null
+      : DEVANAGARI.test(modelQuestion) || !modelQuestion.trim()
+        ? fallbackQuestion(missing)
+        : modelQuestion;
+
+    const body = {
+      data: {
+        transcript: turn.data.transcript,
+        draft,
+        missing_fields: missing,
+        // Recomputed, never taken from the model.
+        ready_for_studio_images: ready,
+        follow_up_question_urdu: followUp,
+        conflicts,
+        model,
+      },
+      request_id: requestId,
+    };
+
+    return NextResponse.json(body, { status: 200, headers: { "X-Request-Id": requestId } });
+  } catch (err) {
+    console.error("[voice/turn]", requestId, err);
+    // A 503 from the provider is not a bug in this app, so say so plainly
+    // instead of hiding it behind "Something went wrong".
+    // A provider-side rejection of the clip/photo is the merchant's input, not a
+    // server crash — report it as such instead of a generic 500.
+    if (err instanceof GeminiError && err.code === "bad_request") {
+      return NextResponse.json(
+        { error: { code: "unreadable_media", message: err.userMessage, requestId } },
+        { status: 422 },
+      );
+    }
+    if (err instanceof GeminiError && err.retryable) {
+      return NextResponse.json(
+        {
+          error: {
+            code: "ai_overloaded",
+            message: "The voice model is busy right now. Say that again in a moment.",
+            requestId,
+          },
+        },
+        { status: 503 },
+      );
+    }
+    const { status, body } = toPublicError(err, requestId);
+    return NextResponse.json(body, { status });
+  }
+}
+
+/** Models sometimes wrap JSON in fences despite being told not to. */
+function stripFences(text: string): string {
+  const t = text.trim();
+  const fenced = t.match(/```(?:json)?\s*([\s\S]*?)```/);
+  return (fenced ? fenced[1] : t).trim();
+}
+
+/**
+ * Did the merchant explicitly correct something?
+ * Kept deliberately narrow: only clear correction markers, so a vague sentence
+ * does not authorise overwriting a settled price.
+ */
+function looksLikeCorrection(text: string): boolean {
+  return /(galat|ghalat|nahi|nhi|correction|change|badal|darust|درست|غلط|نہیں|بدل)/i.test(text);
+}
+
+/**
+ * Server-side fallback question.
+ *
+ * If the model returns ready:false but forgets the question, the merchant would
+ * be stuck looking at a mic button with nothing to answer. Asking the missing
+ * thing ourselves guarantees the loop can always continue.
+ */
+function fallbackQuestion(missing: Array<"price" | "inventory" | "channel">): string {
+  if (missing.includes("channel")) return "کیا آپ یہ پروڈکٹ Shopify پر لگانا چاہتے ہیں یا Instagram پر؟";
+  if (missing.includes("price") && missing.includes("inventory")) {
+    return "اس پروڈکٹ کی قیمت اور کتنے پیس موجود ہیں، بتا دیں؟";
+  }
+  if (missing.includes("price")) return "اس پروڈکٹ کی قیمت کتنی رکھنی ہے؟";
+  if (missing.includes("inventory")) return "اس پروڈکٹ کے کتنے پیس موجود ہیں؟";
+  return "براہ کرم تفصیل دوبارہ بتا دیں۔";
+}

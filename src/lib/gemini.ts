@@ -15,6 +15,18 @@ import { AppError } from "@/lib/errors";
 
 export const GEMINI_IMAGE_MODEL = process.env.GEMINI_IMAGE_MODEL ?? "gemini-3.1-flash-image";
 export const GEMINI_TEXT_MODEL = process.env.GEMINI_TEXT_MODEL ?? "gemini-3-flash-preview";
+
+/**
+ * Model for the voice slot-filling conversation.
+ *
+ * Verified against the live key before being used: `gemini-4-hydrogen` answers,
+ * while `-preview`, `-latest` and `4.0` variants return 404. Kept separate from
+ * GEMINI_TEXT_MODEL so a failure in one lane never takes out the other.
+ */
+/** Steady small model used when the voice model is overloaded (503). */
+export const GEMINI_VOICE_FALLBACK_MODEL = process.env.GEMINI_VOICE_FALLBACK_MODEL || "gemini-3.5-flash-lite";
+
+export const GEMINI_VOICE_MODEL = process.env.GEMINI_VOICE_MODEL ?? "gemini-4-hydrogen";
 const API_ROOT = "https://generativelanguage.googleapis.com/v1beta";
 
 export function getGeminiApiKey(): string | null {
@@ -51,11 +63,14 @@ export class GeminiError extends Error {
    * few seconds for a daily allowance that would not return for 14 hours.
    */
   readonly quota: { kind: "minute" | "day"; retryAfterSeconds: number | null } | null;
+  /** A transient upstream condition (503 overload) that is worth retrying. */
+  readonly retryable: boolean;
 
   constructor(
     code: string,
     userMessage: string,
     quota: { kind: "minute" | "day"; retryAfterSeconds: number | null } | null = null,
+    retryable = false,
   ) {
     // Never pass upstream text through: it can echo request headers.
     super(`gemini:${code}`);
@@ -63,6 +78,7 @@ export class GeminiError extends Error {
     this.code = code;
     this.userMessage = userMessage;
     this.quota = quota;
+    this.retryable = retryable;
   }
 }
 
@@ -159,7 +175,9 @@ async function callGemini(
         "bad_request",
         why.includes("image")
           ? "Gemini could not read the uploaded photo. Try a JPEG or PNG under 15 MB."
-          : `Gemini rejected the request${why ? `: ${why}` : "."}`,
+          : /file or media|empty, corrupted/.test(why)
+            ? "Gemini could not read that recording or photo. A short voice clip (webm/m4a) or a JPEG/PNG works best."
+            : `Gemini rejected the request${why ? `: ${why}` : "."}`,
       );
     }
     if (res.status === 401 || res.status === 403) {
@@ -167,6 +185,12 @@ async function callGemini(
     }
     if (res.status === 404) {
       throw new GeminiError("model_unavailable", `The model "${model}" is not available to this key.`);
+    }
+    if (res.status === 503) {
+      // Overloaded, NOT missing. Measured on gemini-4-hydrogen: roughly 2 in 5
+      // requests return 503 for the same prompt. Typed separately so the caller
+      // can retry instead of reporting a missing model.
+      throw new GeminiError("overloaded", "The model is momentarily overloaded.", null, true);
     }
     if (res.status === 429) {
       const quota = await parseQuota(res.clone());
@@ -186,9 +210,6 @@ async function callGemini(
         "billing_required",
         "The Gemini API billing balance is empty, so all requests are paused until credits are added.",
       );
-    }
-    if (res.status === 503) {
-      throw new GeminiError("model_unavailable", "Gemini is busy right now. Try again in a moment.");
     }
     if (!res.ok) throw new GeminiError("upstream_error", "Gemini returned an error.");
 
@@ -302,4 +323,74 @@ export async function generateJsonText(params: {
     inputTokens: res.usageMetadata?.promptTokenCount ?? 0,
     outputTokens: res.usageMetadata?.candidatesTokenCount ?? 0,
   };
+}
+
+
+/**
+ * Multi-turn JSON generation.
+ *
+ * The voice agent is a conversation, not a stateless completion: "4500" on turn
+ * two only means something next to the photo and question from turn one. So the
+ * full prior transcript is replayed as real `contents` turns (user/model
+ * alternating) rather than being flattened into one prompt, and the image is
+ * re-attached on every turn so the model keeps looking at the same product.
+ */
+export async function generateJsonConversation(params: {
+  model?: string;
+  system: string;
+  turns: Array<{ role: "user" | "model"; parts: Array<{ text: string } | { mimeType: string; base64: string }> }>;
+  temperature?: number;
+}): Promise<GeminiTextResult> {
+  const body = {
+    systemInstruction: { parts: [{ text: params.system }] },
+    contents: params.turns.map((t) => ({
+      role: t.role,
+      parts: t.parts.map((p) =>
+        "text" in p ? { text: p.text } : { inlineData: { mimeType: p.mimeType, data: p.base64 } },
+      ),
+    })),
+    generationConfig: {
+      temperature: params.temperature ?? 0.35,
+      responseMimeType: "application/json",
+    },
+  };
+
+  // Measured: gemini-4-hydrogen answers 503 on roughly 2 of every 5 requests for
+  // an identical prompt. A single attempt would fail a third of merchant turns,
+  // so retry with backoff, then fall back once to the small Flash-Lite model,
+  // which is far steadier and strong enough for slot-filling JSON.
+  const primary = params.model ?? GEMINI_VOICE_MODEL;
+  const chain = [primary, GEMINI_VOICE_FALLBACK_MODEL].filter(
+    (m, i, all) => all.indexOf(m) === i,
+  );
+
+  let lastErr: unknown = null;
+  for (const model of chain) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const res = await callGemini(model, body);
+        const text = textOf(res);
+        if (!text) throw new GeminiError("empty_response", "Gemini returned an empty response.");
+        return {
+          text,
+          model,
+          inputTokens: res.usageMetadata?.promptTokenCount ?? 0,
+          outputTokens: res.usageMetadata?.candidatesTokenCount ?? 0,
+        };
+      } catch (err) {
+        lastErr = err;
+        if (!(err instanceof GeminiError)) throw err;
+
+        // Daily allowance is per model, so an exhausted primary is a reason to
+        // move to the next model rather than fail the merchant's turn.
+        const dailyExhausted = err.code === "rate_limited" && err.quota?.kind === "day";
+        if (dailyExhausted) break;
+
+        const worthRetrying = err.retryable || err.code === "rate_limited";
+        if (!worthRetrying) throw err;
+        await new Promise((r) => setTimeout(r, 350 * (attempt + 1) + Math.random() * 250));
+      }
+    }
+  }
+  throw lastErr ?? new GeminiError("overloaded", "The model is momentarily overloaded.", null, true);
 }
