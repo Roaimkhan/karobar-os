@@ -130,13 +130,28 @@ function describeShotFailure(failures: Array<PromiseRejectedResult>): string {
   for (const f of failures) {
     const err = f.reason;
     if (err instanceof GeminiError) {
-      reasons.add(
-        err.code === "timeout"
-          ? "they took too long"
-          : err.code === "rate_limited"
-            ? "the image model is rate limited"
-            : err.userMessage,
-      );
+      if (err.code === "timeout") {
+        reasons.add("they took too long");
+      } else if (err.code === "rate_limited") {
+        // Distinguish "wait a minute" from "wait until tomorrow". Telling a
+        // merchant to retry shortly when the DAILY allowance is spent sends them
+        // back to the same wall, which is how this looked like a permanent bug.
+        if (err.quota?.kind === "day") {
+          const hours =
+            err.quota.retryAfterSeconds && err.quota.retryAfterSeconds > 0
+              ? Math.max(1, Math.round(err.quota.retryAfterSeconds / 3600))
+              : null;
+          reasons.add(
+            hours
+              ? `the image allowance on this API key is used up for today (about ${hours}h until it resets)`
+              : "the image allowance on this API key is used up for today",
+          );
+        } else {
+          reasons.add("the image model is briefly rate limited");
+        }
+      } else {
+        reasons.add(err.userMessage);
+      }
     } else {
       reasons.add("of an unexpected error");
     }
@@ -414,7 +429,18 @@ export async function generatePreviewForProduct(params: {
         imageNote = `${generated.length} studio image${generated.length === 1 ? "" : "s"} generated from your photo with ${GEMINI_IMAGE_MODEL}.${skipped}`;
       } else {
         imageStatus = "failed";
-        imageNote = `${describeShotFailure(failures) || "Gemini returned no images for this photo."} Your uploaded photo is still usable.`;
+        // When the day's allowance is gone, say so in terms a merchant can act on
+        // instead of inviting a retry that will fail identically every time.
+        const daily = failures.some(
+          (f) =>
+            f.reason instanceof GeminiError &&
+            f.reason.code === "rate_limited" &&
+            f.reason.quota?.kind === "day",
+        );
+        const reason = describeShotFailure(failures) || "Gemini returned no images for this photo";
+        imageNote = daily
+          ? `Studio images are unavailable: ${reason}. This limit is per Gemini API key and resets daily (midnight Pacific). Enable billing on the key, or use a paid key, to generate studio images again. Your uploaded photo is still usable.`
+          : `${reason[0].toUpperCase()}${reason.slice(1)}. Your uploaded photo is still usable.`;
       }
     } catch (err) {
       // Any failure here degrades to "merchant photo only" — never a 500, and

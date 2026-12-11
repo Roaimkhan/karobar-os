@@ -42,13 +42,63 @@ export function requireGeminiKey(): string {
 export class GeminiError extends Error {
   readonly code: string;
   readonly userMessage: string;
-  constructor(code: string, userMessage: string) {
+  /**
+   * Set only for 429s: WHICH quota ran out and when it comes back.
+   *
+   * Gemini answers a quota failure with a `QuotaFailure` detail naming the exact
+   * counter (per-minute vs per-day) and a `RetryInfo` with a delay. Collapsing all
+   * of that into "rate limited, try again in a moment" told merchants to wait a
+   * few seconds for a daily allowance that would not return for 14 hours.
+   */
+  readonly quota: { kind: "minute" | "day"; retryAfterSeconds: number | null } | null;
+
+  constructor(
+    code: string,
+    userMessage: string,
+    quota: { kind: "minute" | "day"; retryAfterSeconds: number | null } | null = null,
+  ) {
     // Never pass upstream text through: it can echo request headers.
     super(`gemini:${code}`);
     this.name = "GeminiError";
     this.code = code;
     this.userMessage = userMessage;
+    this.quota = quota;
   }
+}
+
+/**
+ * Reads the quota failure out of a 429 body.
+ *
+ * Google returns something like:
+ *   details: [{ "@type": "...QuotaFailure", violations: [{ quotaId: "...PerDay..." }] },
+ *             { "@type": "...RetryInfo", retryDelay: "51128s" }]
+ * The `kind` decides the advice: a per-minute limit means retry shortly, a
+ * per-day limit means the allowance is spent until midnight Pacific.
+ */
+async function parseQuota(res: Response): Promise<{
+  kind: "minute" | "day";
+  retryAfterSeconds: number | null;
+}> {
+  let kind: "minute" | "day" = "minute";
+  let retryAfterSeconds: number | null = null;
+  try {
+    const body = (await res.json()) as {
+      error?: { details?: Array<Record<string, unknown>> };
+    };
+    for (const det of body.error?.details ?? []) {
+      const violations = det.violations as Array<{ quotaId?: string }> | undefined;
+      for (const v of violations ?? []) {
+        if (v.quotaId?.includes("PerDay")) kind = "day";
+      }
+      const delay = det.retryDelay;
+      if (typeof delay === "string" && delay.endsWith("s")) {
+        retryAfterSeconds = Number.parseInt(delay.slice(0, -1), 10) || null;
+      }
+    }
+  } catch {
+    // A body we cannot parse is still a 429; treat it as a short throttle.
+  }
+  return { kind, retryAfterSeconds };
 }
 
 type GeminiPart = { text?: string } | { inlineData: { mimeType: string; data: string } };
@@ -119,7 +169,14 @@ async function callGemini(
       throw new GeminiError("model_unavailable", `The model "${model}" is not available to this key.`);
     }
     if (res.status === 429) {
-      throw new GeminiError("rate_limited", "Gemini is rate limiting us. Try again in a moment.");
+      const quota = await parseQuota(res.clone());
+      throw new GeminiError(
+        "rate_limited",
+        quota.kind === "day"
+          ? "This model's daily allowance on the current Gemini API key is used up."
+          : "Gemini is briefly rate limiting us.",
+        quota,
+      );
     }
     if (res.status === 503) {
       throw new GeminiError("model_unavailable", "Gemini is busy right now. Try again in a moment.");
