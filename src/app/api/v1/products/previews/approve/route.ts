@@ -21,6 +21,23 @@ import { enqueueDraftJob, executeCreateShopifyDraftJob } from "@/lib/shopify-dra
  */
 export const dynamic = "force-dynamic";
 
+/**
+ * Errors that cannot be fixed by waiting. Recording them as `queued` would leave
+ * the merchant watching a spinner that never resolves.
+ */
+const TERMINAL_DRAFT_CODES = new Set([
+  "missing_credentials",
+  "credential_unavailable",
+  "credential_decrypt_failed",
+  "store_disconnected",
+  "store_not_found",
+  "product_not_found",
+  "preview_changed",
+  "refresh_unavailable",
+  "token_refresh_failed",
+  "client_credentials_failed",
+]);
+
 const Body = z.object({
   preview_id: z.string().uuid(),
   revision_number: z.number().int().positive(),
@@ -139,9 +156,17 @@ export async function POST(req: Request) {
           createdBy: tenant.userId,
         });
 
-        // Execute inline so the demo completes in one request. Failures leave the
-        // job queued for the next worker tick instead of surfacing as an error.
-        let execution: { status: string; shopify?: unknown; error?: string } = { status: "queued" };
+        // Execute inline so the demo completes in one request.
+        //
+        // A failure is reported honestly, and the two kinds are distinguished:
+        // TRANSIENT (Shopify throttling, a network blip) stays queued for the next
+        // worker tick. PERMANENT (no credential, store revoked, preview changed)
+        // is marked failed immediately — telling a merchant "queued and will
+        // retry" when no retry can ever succeed is how they end up waiting
+        // forever on a button that already lost.
+        let execution: { status: string; shopify?: unknown; error?: string; terminal?: boolean } = {
+          status: "queued",
+        };
         try {
           const res = await executeCreateShopifyDraftJob({ jobId });
           execution = {
@@ -149,10 +174,35 @@ export async function POST(req: Request) {
             shopify: { product_id: res.shopifyProductId, admin_url: res.adminUrl, reused: res.reused },
           };
         } catch (err) {
-          execution = {
-            status: "queued",
-            error: err instanceof AppError ? err.message : "Draft creation is queued and will retry.",
-          };
+          const code = err instanceof AppError ? err.code : "unknown";
+          const message = err instanceof AppError ? err.message : "Draft creation could not start.";
+          const terminal =
+            TERMINAL_DRAFT_CODES.has(code) || (err instanceof AppError && err.status >= 400 && err.status < 500);
+
+          if (terminal) {
+            await db.from("audit_log").insert({
+              org_id: tenant.orgId,
+              actor_type: "system",
+              actor_id: null,
+              action: "shopify.draft_failed",
+              entity_type: "product",
+              entity_id: preview.product_id,
+              after: { code },
+              metadata: { job_id: jobId, preview_id: preview.id, detail: message.slice(0, 400) },
+            });
+
+            await db
+              .from("jobs")
+              .update({
+                status: "failed",
+                last_error: `${code}: ${message}`.slice(0, 500),
+                finished_at: new Date().toISOString(),
+              })
+              .eq("id", jobId)
+              .eq("org_id", tenant.orgId);
+          }
+
+          execution = { status: terminal ? "failed" : "queued", error: message, terminal };
         }
 
         const body = {

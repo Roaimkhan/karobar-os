@@ -91,8 +91,20 @@ export function PreviewReview({
       const json = await res.json();
       if (!res.ok) throw new Error(json?.error?.message ?? "Approval failed.");
 
-      const shopify = json?.data?.execution?.shopify;
-      if (shopify?.admin_url) setResult({ admin_url: shopify.admin_url });
+      const execution = json?.data?.execution;
+      const shopify = execution?.shopify;
+
+      if (shopify?.admin_url) {
+        setResult({ admin_url: shopify.admin_url });
+      } else if (execution?.status === "failed") {
+        // The approval was recorded, but the Shopify write is permanently blocked.
+        // Say so plainly instead of leaving the merchant on a "queued" promise.
+        setError(
+          `${execution.error ?? "Shopify did not accept the draft."} Reconnect the store, then approve again.`,
+        );
+      } else if (execution?.status === "queued") {
+        setError("Shopify is busy, so the draft is queued and will retry automatically.");
+      }
       router.refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Approval failed.");
