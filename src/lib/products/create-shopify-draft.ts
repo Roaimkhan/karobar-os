@@ -5,7 +5,7 @@ import { adminClient } from "@/lib/supabase/admin";
 import { enqueueDraftJob, executeCreateShopifyDraftJob } from "@/lib/shopify-draft";
 
 /**
- * Turns the latest generated preview into a Shopify product with status DRAFT.
+ * Turns the latest generated preview into a published Shopify product.
  *
  * This deliberately reuses the same job executor the worker and the review screen
  * use, so the approval/hash/idempotency guarantees are identical no matter which
@@ -16,6 +16,8 @@ export async function createShopifyDraftForProduct(params: {
   orgId: string;
   userId: string;
   productId: string;
+  /** The variation the merchant was looking at becomes the primary image. */
+  primaryImageIndex?: number;
 }): Promise<{ shopifyProductId: string; adminUrl: string | null }> {
   const db = adminClient();
 
@@ -39,7 +41,7 @@ export async function createShopifyDraftForProduct(params: {
 
   const { data: preview } = await db
     .from("product_previews")
-    .select("id, revision_number, payload_hash, status")
+    .select("id, revision_number, payload_hash, status, staged_image_paths")
     .eq("product_id", params.productId)
     .eq("org_id", params.orgId)
     .order("revision_number", { ascending: false })
@@ -55,6 +57,18 @@ export async function createShopifyDraftForProduct(params: {
     await db
       .from("product_previews")
       .update({ status: "approved", approved_at: new Date().toISOString(), approved_by: params.userId })
+      .eq("id", preview.id)
+      .eq("org_id", params.orgId);
+  }
+
+  // Put the toggled variation first so it is the product's primary image.
+  const staged = (preview.staged_image_paths as string[] | null) ?? [];
+  const idx = params.primaryImageIndex ?? 0;
+  if (staged.length > 1 && idx > 0 && idx < staged.length) {
+    const reordered = [staged[idx], ...staged.filter((_, i) => i !== idx)];
+    await db
+      .from("product_previews")
+      .update({ staged_image_paths: reordered })
       .eq("id", preview.id)
       .eq("org_id", params.orgId);
   }

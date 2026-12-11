@@ -92,7 +92,7 @@ export async function* runListingPipeline(params: {
       // PreviewResult already carries signed urls for the staged images.
       yield {
         event: "images_ready",
-        message: `${preview.stagedImageUrls.length} studio image(s) ready.`,
+        message: `${preview.stagedImageUrls.length} image(s) ready.`,
         data: { image_urls: preview.stagedImageUrls },
       };
     } else {

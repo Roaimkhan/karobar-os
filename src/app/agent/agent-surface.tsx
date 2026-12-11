@@ -567,7 +567,7 @@ export default function AgentSurface({
    * first, then presses this — nothing reaches their store without that decision.
    * A reconnect problem keeps every generated thing on screen.
    */
-  const uploadToShopify = async () => {
+  const uploadToShopify = async (primaryImageIndex: number = activeImage) => {
     if (!createdProductId) return;
     setUploadError(null);
     setUploadState('uploading');
@@ -575,7 +575,8 @@ export default function AgentSurface({
       const res = await fetch(`/api/v1/products/${createdProductId}/shopify-draft`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({}),
+        // The toggled variation becomes the primary image; the rest still go up.
+        body: JSON.stringify({ primary_image_index: primaryImageIndex }),
       });
       const json = await res.json().catch(() => ({}));
 
@@ -1476,7 +1477,7 @@ export default function AgentSurface({
                 {/* The delivered studio card is the final surface: it carries the
                     generated images, the merchant's numbers and the single publish
                     action, so nothing needs a separate button further down. */}
-                {studioImages.length > 0 && createdProductId && (
+                {studioImages.length > 0 && (
                   <div className="w-full flex justify-center pt-1">
                     <ShopifyStudioCard
                       product={{
@@ -1492,7 +1493,10 @@ export default function AgentSurface({
                       needsReconnect={shopifyNeedsReconnect}
                       statusMessage={uploadError}
                       publishedUrl={shopifyAdminUrl}
-                      onPublishToShopify={() => void uploadToShopify()}
+                      onPublishToShopify={(payload) => {
+                        const idx = (payload as { selectedIndex?: number } | null)?.selectedIndex;
+                        void uploadToShopify(typeof idx === 'number' ? idx : activeImage);
+                      }}
                       onReconnectShopify={() => {
                         window.location.href = '/dashboard';
                       }}

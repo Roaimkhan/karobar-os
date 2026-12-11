@@ -9,14 +9,14 @@ import type { GeneratedListing } from "@/lib/ai/schemas";
 
 /**
  * Executes `create_shopify_draft` jobs: takes an APPROVED preview and creates a
- * DRAFT product in Shopify with its images attached.
+ * live product in Shopify with its images attached.
  *
  * Idempotency chain (three independent layers):
  *   1. job unique (job_type, dedupe_key) — one job per (preview, revision)
  *   2. shopify_write_log unique (store, operation, idempotency_key)
  *   3. products.shopify_product_id unique + marker-tag reconciliation in Shopify
  *
- * Nothing here can publish: status is forced to DRAFT.
+ * The write is explicit: this only runs when the merchant presses Upload.
  */
 
 export function draftJobDedupeKey(previewId: string): string {

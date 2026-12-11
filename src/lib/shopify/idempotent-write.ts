@@ -119,7 +119,7 @@ export async function createShopifyDraftIdempotent(params: {
   try {
     const product = await client.productCreate({
       ...input,
-      status: "DRAFT", // hard-coded: this path never publishes
+      status: input.status ?? "ACTIVE", // the merchant chose to publish; do not downgrade
       tags: [...new Set([...input.tags, marker])],
     });
 

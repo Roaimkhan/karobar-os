@@ -31,10 +31,16 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       throw new AppError("invalid_product", 422, "Invalid product id");
     }
 
+    const body = await req.json().catch(() => ({}));
+    const primaryImageIndex = Number.isInteger(body?.primary_image_index)
+      ? Math.max(0, Number(body.primary_image_index))
+      : 0;
+
     const result = await createShopifyDraftForProduct({
       orgId: tenant.orgId,
       userId: tenant.userId,
       productId: id,
+      primaryImageIndex,
     });
 
     return NextResponse.json(
