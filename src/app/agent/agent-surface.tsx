@@ -35,6 +35,8 @@ import {
 } from 'lucide-react';
 import ShopifyStudioCard from '@/components/shopify-studio-card';
 import { useStatus } from '@/components/status-bar';
+import { ChatSidebar } from '@/components/chat-sidebar';
+import { useAgentSessions } from '@/lib/agent-sessions';
 
 // ============================================================================
 // CUSTOM SVG LOGOS & 3D-STYLE STICKERS (MATCHING REFERENCE AESTHETIC)
@@ -358,6 +360,24 @@ export default function AgentSurface({
   // Same mechanics as the dashboard card: window.open must happen synchronously
   // inside the click, then the popup is navigated to the OAuth install route.
   const status = useStatus();
+
+  /**
+   * Sessions: the chat, its photo, its slots and its studio images live in
+   * localStorage so a reload, an OAuth round trip or a reconnect returns to the
+   * same card instead of a bill for regenerating.
+   */
+  const {
+    sessions,
+    active: activeSession,
+    activeId,
+    patchActive,
+    createSession,
+    selectSession,
+    deleteSession,
+    adoptProduct,
+  } = useAgentSessions();
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+
   const [storeMenuOpen, setStoreMenuOpen] = useState(false);
   /** Set when a publish came back "reconnect": show the address form, not Disconnect. */
   const [forceConnectForm, setForceConnectForm] = useState(false);
@@ -479,11 +499,20 @@ export default function AgentSurface({
         const urls: string[] = Array.isArray(json?.data?.image_urls) ? json.data.image_urls : [];
         if (cancelled || !product?.id || urls.length === 0) return;
 
+        const listing = json?.data?.listing ?? {};
         setCreatedProductId(String(product.id));
         setStudioImages(urls);
+        adoptProduct({
+          productId: String(product.id),
+          urls,
+          title: listing.title ?? product.title_hint ?? null,
+          description: listing.description ?? null,
+          price: typeof listing.price === 'number' ? listing.price : null,
+          adminUrl: product.shopify_admin_url ?? null,
+          published: product.status === 'published',
+        });
         setActiveImage(0);
         if (product.shopify_admin_url) setShopifyAdminUrl(String(product.shopify_admin_url));
-        const listing = json?.data?.listing ?? {};
         setDraft((prev) => ({
           ...prev,
           title: listing.title ?? product.title_hint ?? prev.title,
@@ -552,6 +581,96 @@ export default function AgentSurface({
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [shopifyNeedsReconnect, setShopifyNeedsReconnect] = useState(false);
   const [uploadState, setUploadState] = useState<'idle' | 'uploading' | 'done'>('idle');
+
+  /**
+   * Mirror live state into the active session after every meaningful change.
+   * Written synchronously to localStorage, so nothing is lost if the tab reloads
+   * mid-run or the merchant leaves for an OAuth approval.
+   */
+  useEffect(() => {
+    if (!activeId) return;
+    patchActive(() => ({
+      messages: chat,
+      attachedPhoto: photoPath ? { name: initialPhotoName ?? 'photo', path: photoPath } : null,
+      extractedSlots: {
+        title: draft.title,
+        description: draft.description,
+        price: draft.price,
+        inventory: draft.inventory,
+        channel: draft.channel,
+        inferred_weight: draft.inferred_weight,
+      },
+      generatedStudioImages: studioImages,
+      selectedImageIndex: activeImage,
+      productId: createdProductId,
+      publishedProductUrl: shopifyAdminUrl,
+      shopifyPublishStatus:
+        uploadState === 'done' || shopifyAdminUrl
+          ? 'published'
+          : studioImages.length
+            ? 'studio_ready'
+            : 'draft',
+      missingFields,
+      ready,
+    }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    activeId,
+    chat,
+    photoPath,
+    draft,
+    studioImages,
+    activeImage,
+    createdProductId,
+    shopifyAdminUrl,
+    uploadState,
+    missingFields,
+    ready,
+  ]);
+
+  /** Clicking a chat restores the whole thing: turns, photo, slots, images, pick. */
+  const openSession = (id: string) => {
+    selectSession(id);
+    const target = sessions.find((s) => s.id === id);
+    if (!target) return;
+    setChat(target.messages);
+    setDraft((prev) => ({ ...prev, ...target.extractedSlots, tags: prev.tags }) as typeof prev);
+    setMissingFields((target.missingFields ?? []) as Array<'price' | 'inventory' | 'channel'>);
+    setReady(target.ready);
+    setStudioImages(target.generatedStudioImages);
+    setActiveImage(target.selectedImageIndex);
+    setCreatedProductId(target.productId);
+    setShopifyAdminUrl(target.publishedProductUrl);
+    setUploadState(target.shopifyPublishStatus === 'published' ? 'done' : 'idle');
+    setUploadError(null);
+    setShopifyNeedsReconnect(target.shopifyPublishStatus === 'reconnect');
+    setRunEvents([]);
+    if (target.attachedPhoto?.path) {
+      photoPathRef.current = target.attachedPhoto.path;
+      setPhotoPath(target.attachedPhoto.path);
+    }
+  };
+
+  /** A fresh session, on a clean surface, without touching the previous ones. */
+  const startNewChat = () => {
+    createSession();
+    setChat([]);
+    setDraft(EMPTY_DRAFT);
+    setMissingFields([]);
+    setReady(false);
+    setStudioImages([]);
+    setActiveImage(0);
+    setCreatedProductId(null);
+    setShopifyAdminUrl(null);
+    setUploadState('idle');
+    setUploadError(null);
+    setShopifyNeedsReconnect(false);
+    setRunEvents([]);
+    setTurnError(null);
+    photoPathRef.current = null;
+    setPhotoPath(null);
+    status.clear();
+  };
 
   /** The hero collapses once a turn exists; after that the composer docks. */
   const hasConversation = chat.length > 0 || ready || Boolean(createdProductId);
@@ -1210,6 +1329,20 @@ export default function AgentSurface({
           animation: soundWave 0.9s ease-in-out infinite;
         }
       `}</style>
+
+      {/* Collapsible sessions sidebar: chats and created products. Collapsed it is
+          a single rail button; on narrow screens it becomes a drawer so it can
+          never squeeze the composer. */}
+      <ChatSidebar
+        sessions={sessions}
+        activeId={activeId}
+        open={sidebarOpen}
+        onToggle={() => setSidebarOpen((v) => !v)}
+        onNewChat={startNewChat}
+        onSelect={openSession}
+        onDelete={deleteSession}
+        onOpenProduct={(url) => window.open(url, '_blank', 'noopener')}
+      />
 
       {/* Subtle Ambient Aura Glow Behind Center */}
       <div
