@@ -162,6 +162,9 @@ export async function generateStudioImage(params: {
   prompt: string;
   sourceImage: { base64: string; mimeType: string };
   aspectRatio?: "1:1" | "3:4" | "4:3";
+  /** Caller-supplied ceiling. Image models are slower than text; the caller knows
+   *  what the surrounding request can afford. */
+  timeoutMs?: number;
 }): Promise<GeminiImageResult> {
   const res = await callGemini(GEMINI_IMAGE_MODEL, {
     contents: [
@@ -177,7 +180,7 @@ export async function generateStudioImage(params: {
       responseModalities: ["IMAGE"],
       imageConfig: { aspectRatio: params.aspectRatio ?? "1:1" },
     },
-  });
+  }, { timeoutMs: params.timeoutMs });
 
   const parts = res.candidates?.[0]?.content?.parts ?? [];
   const imagePart = parts.find(

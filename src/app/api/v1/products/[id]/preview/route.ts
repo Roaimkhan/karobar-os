@@ -13,11 +13,16 @@ import { geminiConfigured } from "@/lib/gemini";
  *
  * Generates (or reuses) a reviewable preview: listing copy + studio images.
  *
- * Runs inline for the hackathon demo (a few seconds with Gemini). The same work
- * is also enqueued as a job for the durable path — generation is idempotent on
- * (product, request fingerprint), so a double-click cannot stack revisions.
+ * Runs inline for the hackathon demo. The same work is also enqueued as a job for
+ * the durable path — generation is idempotent on (product, request fingerprint),
+ * so a double-click cannot stack revisions.
+ *
+ * `maxDuration` is raised because copy generation plus studio-image generation
+ * cannot fit in the default window. Shots run concurrently and each has its own
+ * ceiling, so this is headroom rather than a target.
  */
 export const dynamic = "force-dynamic";
+export const maxDuration = 300;
 
 const Body = z.object({
   force_regenerate: z.boolean().default(false),
@@ -89,7 +94,32 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
           return { status: 200, body, value: body };
         } catch (err) {
           await db.from("products").update({ status: "needs_review" }).eq("id", id).eq("org_id", tenant.orgId);
-          throw err;
+
+          // A generation failure must never reach the merchant as "Something went
+          // wrong". Two things go wrong here in practice: the local fallback
+          // template itself rejects thin facts, and a provider call fails in a
+          // way nobody typed a code for. Both become an explained, actionable
+          // AppError, and the raw detail is persisted on the agent_run.
+          if (err instanceof AppError) throw err;
+
+          const message = err instanceof Error ? err.message : String(err);
+          const friendly = /schema/i.test(message)
+            ? "We could not build a draft from the details supplied. Add a short description and try again."
+            : /timeout/i.test(message)
+              ? "Generation took too long. Please try again — the second attempt is usually faster."
+              : "Draft generation failed before anything was saved. Please try again.";
+
+          await db.from("audit_log").insert({
+            org_id: tenant.orgId,
+            actor_type: "system",
+            actor_id: null,
+            action: "preview.failed",
+            entity_type: "product",
+            entity_id: id,
+            metadata: { detail: message.slice(0, 400), request_id: requestId },
+          });
+
+          throw new AppError("preview_failed", 502, friendly);
         }
       },
     });

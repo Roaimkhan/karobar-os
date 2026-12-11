@@ -113,6 +113,37 @@ export function computePayloadHash(params: {
 // Studio image prompts
 // ---------------------------------------------------------------------------
 
+/**
+ * Per-shot ceiling for studio image generation.
+ *
+ * The route executes inline inside a 300s serverless limit. Copy generation plus
+ * uploads plus database writes need the remainder, so each shot gets this much
+ * and the shots run concurrently — total wall clock stays well inside the limit
+ * instead of being the sum of the parts.
+ */
+const IMAGE_SHOT_TIMEOUT_MS = 75_000;
+
+/** Merchant-readable summary of why shots were dropped, without upstream noise. */
+function describeShotFailure(failures: Array<PromiseRejectedResult>): string {
+  if (!failures.length) return "";
+  const reasons = new Set<string>();
+  for (const f of failures) {
+    const err = f.reason;
+    if (err instanceof GeminiError) {
+      reasons.add(
+        err.code === "timeout"
+          ? "they took too long"
+          : err.code === "rate_limited"
+            ? "the image model is rate limited"
+            : err.userMessage,
+      );
+    } else {
+      reasons.add("of an unexpected error");
+    }
+  }
+  return [...reasons].slice(0, 2).join("; ");
+}
+
 const STUDIO_SHOTS = [
   {
     kind: "generated_angle" as const,
@@ -333,13 +364,21 @@ export async function generatePreviewForProduct(params: {
         materials: facts.materials,
       });
 
-      const generated: Array<{ path: string; url: string }> = [];
-      for (const shot of STUDIO_SHOTS) {
-        try {
+      // Studio shots run CONCURRENTLY, not one after another.
+      //
+      // Sequentially, three shots at a 90-second ceiling each can need 270s, which
+      // overruns the whole request and surfaces as an unexplained 500 — the
+      // merchant gets nothing even though the copy step succeeded. Concurrently
+      // the wall clock is the slowest single shot, and the per-request budget
+      // below is what actually bounds it.
+      const settled = await Promise.allSettled(
+        STUDIO_SHOTS.map(async (shot) => {
           const img = await generateStudioImage({
             prompt: `${clause}\n\nShot direction: ${shot.direction}`,
             sourceImage: source,
             aspectRatio: shot.kind === "generated_lifestyle" ? "4:3" : "1:1",
+            // Leave room for the uploads and the database writes that follow.
+            timeoutMs: IMAGE_SHOT_TIMEOUT_MS,
           });
 
           const ext = img.mimeType.includes("jpeg") ? "jpg" : "png";
@@ -352,23 +391,30 @@ export async function generatePreviewForProduct(params: {
           });
           if (upErr) throw new Error(`upload_failed:${upErr.message}`);
 
-          generated.push({ path, url: path });
-        } catch (shotErr) {
-          // One failed shot must not sink the whole preview.
-          if (shotErr instanceof GeminiError && shotErr.code.startsWith("no_image")) continue;
-          throw shotErr;
-        }
-      }
+          return path;
+        }),
+      );
+
+      const generated = settled
+        .filter((r): r is PromiseFulfilledResult<string> => r.status === "fulfilled")
+        .map((r) => r.value);
+
+      // Partial success is success. One slow or refused shot must not discard the
+      // others, and must never fail the preview.
+      const failures = settled.filter((r): r is PromiseRejectedResult => r.status === "rejected");
 
       if (generated.length) {
-        stagedPaths = [sourcePath, ...generated.map((g) => g.path)];
+        stagedPaths = [sourcePath, ...generated];
         imageStatus = "ready";
         imageProvider = "gemini";
         imageModel = GEMINI_IMAGE_MODEL;
-        imageNote = `${generated.length} studio image${generated.length === 1 ? "" : "s"} generated from your photo with ${GEMINI_IMAGE_MODEL}.`;
+        const skipped = failures.length
+          ? ` ${failures.length} shot${failures.length === 1 ? "" : "s"} did not finish${describeShotFailure(failures)}.`
+          : "";
+        imageNote = `${generated.length} studio image${generated.length === 1 ? "" : "s"} generated from your photo with ${GEMINI_IMAGE_MODEL}.${skipped}`;
       } else {
         imageStatus = "failed";
-        imageNote = "Gemini returned no images for this photo. Your uploaded photo is still usable.";
+        imageNote = `${describeShotFailure(failures) || "Gemini returned no images for this photo."} Your uploaded photo is still usable.`;
       }
     } catch (err) {
       // Any failure here degrades to "merchant photo only" — never a 500, and

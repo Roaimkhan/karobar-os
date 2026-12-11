@@ -88,7 +88,18 @@ export function buildVariantBlock(facts: MerchantFacts): string {
  * a merchant with no AI key still gets a reviewable draft instead of an error.
  */
 export function localListing(facts: MerchantFacts): GeneratedListing {
-  const baseTitle = (facts.titleHint ?? "Handcrafted piece").trim().slice(0, 70);
+  // A merchant's first pass is often one word: "bowl". The template must still
+  // produce a valid draft, because this is the path they see whenever the model
+  // is unavailable — and a template that throws on thin input turns a missing
+  // key or a rate limit into an unexplained 500.
+  const hint = (facts.titleHint ?? "").trim();
+  const primaryMaterial = facts.materials[0]?.trim() ?? "";
+  const baseTitle = ensureMinLength(
+    [hint, primaryMaterial].filter(Boolean).join(" ") || "Handcrafted artisan piece",
+    8,
+    70,
+  );
+
   const materialLine = facts.materials.length
     ? `Made with ${facts.materials.slice(0, 4).join(", ")}.`
     : "";
@@ -96,7 +107,7 @@ export function localListing(facts: MerchantFacts): GeneratedListing {
   const paragraphs = [
     facts.descriptionFacts
       ? `<p>${escapeHtml(facts.descriptionFacts.split(/\n{2,}/)[0].slice(0, 600))}</p>`
-      : `<p>${escapeHtml(baseTitle)}.</p>`,
+      : `<p>${escapeHtml(describeForShallowFacts(baseTitle, facts))}</p>`,
     materialLine ? `<p>${escapeHtml(materialLine)}</p>` : "",
     `<p>Each piece is prepared in small batches by the maker. Because the work is done by hand, small variations between pieces are normal.</p>`,
   ].filter(Boolean);
@@ -132,6 +143,37 @@ export function localListing(facts: MerchantFacts): GeneratedListing {
     ],
     missing_facts: missing,
   };
+}
+
+/**
+ * Pads a short string to `min` characters without inventing product facts.
+ * The padding is a neutral category word, never a specification, price, size or
+ * material the merchant did not supply.
+ */
+export function ensureMinLength(value: string, min: number, max: number): string {
+  let out = value.trim().slice(0, max);
+  if (out.length >= min) return out;
+  // Only neutral, non-factual framing words are appended.
+  const pad = ["handcrafted", "artisan", "piece"];
+  for (const word of pad) {
+    if (out.length >= min) break;
+    const lower = out.toLowerCase();
+    if (!lower.split(/\s+/).includes(word)) out = `${out} ${word}`.trim();
+  }
+  return out.slice(0, max);
+}
+
+/**
+ * Copy for a merchant who supplied almost nothing. It says only what is true —
+ * that the item is listed and awaiting detail — and names what is missing,
+ * rather than fabricating a description.
+ */
+function describeForShallowFacts(title: string, facts: MerchantFacts): string {
+  const bits = [`${title} from a small workshop in Pakistan.`];
+  bits.push(
+    "Full details are being prepared by the maker. Message us if you need dimensions, care instructions or delivery times before ordering.",
+  );
+  return bits.join(" ");
 }
 
 function escapeHtml(s: string): string {
