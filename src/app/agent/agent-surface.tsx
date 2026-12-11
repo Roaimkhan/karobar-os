@@ -521,7 +521,9 @@ export default function AgentSurface({
           setTurnError('That clip was too short. Hold the mic and speak, or type your answer.');
           return;
         }
-        if (blob.size > 5_600_000) {
+        // Base64 adds ~33%, and the whole request must stay under Vercel's
+        // 4.5 MB body cap, so hold the raw clip well below it.
+        if (blob.size > 3_200_000) {
           setTurnError('That clip is too long. Keep each answer under about 20 seconds.');
           return;
         }

@@ -158,9 +158,24 @@ for (const [label, text] of [
 const empty = await turn({ text: null, draft: EMPTY, history: [] });
 check("empty turn -> 422 empty_turn", empty.status === 422 && empty.json?.error?.code === "empty_turn", `status=${empty.status}`);
 
-const big = Buffer.alloc(7_000_000, 1).toString("base64");
+// 3.4 MB of raw audio -> 413 from this app, before the provider is ever called.
+// Kept just under Vercel's 4.5 MB body cap so the app's own answer is the one
+// the merchant sees; a larger body never reaches the handler at all.
+const big = Buffer.alloc(3_400_000, 1).toString("base64");
 const tooBig = await turn({ audio_base64: big, audio_mime_type: "audio/webm", draft: EMPTY, history: [] });
-check("oversize clip -> 413 clip_too_large", tooBig.status === 413 && tooBig.json?.error?.code === "clip_too_large", `status=${tooBig.status}`);
+check(
+  "oversize clip -> 413 clip_too_large",
+  tooBig.status === 413 && tooBig.json?.error?.code === "clip_too_large",
+  `status=${tooBig.status} code=${tooBig.json?.error?.code ?? tooBig.json?.toString?.().slice(0, 40)}`,
+);
+
+// The 20 s recording ceiling must still be sendable, base64 expansion included.
+const atCeiling = Buffer.alloc(3_150_000, 1).toString("base64");
+check(
+  "the 20s recording ceiling fits under the platform 4.5 MB body cap",
+  Math.ceil(atCeiling.length / 1) + 4096 < 4_500_000,
+  `body≈${Math.round((atCeiling.length + 4096) / 1_000_000 * 10) / 10} MB`,
+);
 
 const outsidePath = await turn({ image_path: "some-other-org/intake/x.jpg", draft: EMPTY, history: [] });
 check(

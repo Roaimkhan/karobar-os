@@ -34,7 +34,15 @@ import { VOICE_SYSTEM_PROMPT, draftBlock, historyBlock } from "@/lib/voice/promp
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
-const MAX_CLIP_BYTES = 6 * 1024 * 1024; // ~20s of compressed speech
+/**
+ * Vercel caps a serverless request body at 4.5 MB and rejects anything larger
+ * with a plain-text FUNCTION_PAYLOAD_TOO_LARGE *before* this handler runs. A 6 MB
+ * allowance was therefore unreachable in production, so the real ceiling is set
+ * below the platform limit and enforced here, where the merchant gets a JSON
+ * answer they can act on.
+ */
+const VERCEL_PAYLOAD_LIMIT = 4_500_000;
+const MAX_CLIP_BYTES = 3_200_000; // ~20s of Opus speech, base64-expanded stays < 4.5 MB
 
 const Body = z.object({
   /** Product photo: storage path under this tenant, or an inline data URL. */
