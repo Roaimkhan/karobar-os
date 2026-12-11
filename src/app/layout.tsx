@@ -21,7 +21,9 @@ export const metadata: Metadata = {
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
     <html lang="en">
-      <body>{children}</body>
+      {/* globals.css is not loaded here, so nothing resets the document. The
+          default 8px body margin left a white frame around every dark page. */}
+      <body style={{ margin: 0, background: "#090a10", color: "#e2e8f0" }}>{children}</body>
     </html>
   );
 }

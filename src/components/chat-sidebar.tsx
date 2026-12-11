@@ -44,25 +44,9 @@ export function ChatSidebar({
   const expanded = isMobile ? drawer : open;
   const products = sessions.filter((s) => s.productId || s.generatedStudioImages.length > 0);
 
-  // --- Collapsed rail -------------------------------------------------------
-  if (!expanded) {
-    return (
-      <>
-        {isMobile && null}
-        <button
-          type="button"
-          onClick={() => (isMobile ? setDrawer(true) : onToggle())}
-          title="Open chats"
-          aria-label="Open chats"
-          className="fixed left-16 top-4 z-40 hidden sm:flex h-9 w-9 items-center justify-center rounded-xl border border-white/10 bg-[#131622]/90 text-slate-300 backdrop-blur-md hover:text-white hover:bg-[#191d2e] transition-colors cursor-pointer"
-        >
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-            <path d="M4 6h16M4 12h10M4 18h13" strokeLinecap="round" />
-          </svg>
-        </button>
-      </>
-    );
-  }
+  // Collapsed: nothing floats. The left nav rail owns the toggle, so the surface
+  // has no stray button sitting in the corner.
+  if (!expanded && !isMobile) return null;
 
   const panel = (
     <div className="flex h-full w-[268px] flex-col rounded-2xl border border-white/10 bg-[#131622]/95 backdrop-blur-xl shadow-[0_24px_60px_rgba(0,0,0,0.55)]">
@@ -243,17 +227,6 @@ export function ChatSidebar({
   if (isMobile) {
     return (
       <>
-        <button
-          type="button"
-          onClick={() => setDrawer(true)}
-          title="Open chats"
-          aria-label="Open chats"
-          className="fixed left-3 top-3 z-40 flex h-9 w-9 items-center justify-center rounded-xl border border-white/10 bg-[#131622]/90 text-slate-300 backdrop-blur-md cursor-pointer"
-        >
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-            <path d="M4 6h16M4 12h10M4 18h13" strokeLinecap="round" />
-          </svg>
-        </button>
         {drawer && (
           <div className="fixed inset-0 z-50 flex">
             <div className="absolute inset-0 bg-black/60" onClick={() => setDrawer(false)} />

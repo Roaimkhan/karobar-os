@@ -1373,15 +1373,17 @@ export default function AgentSurface({
             { id: 'search', icon: Search, label: 'Search' },
             { id: 'catalog', icon: LayoutGrid, label: 'Products' },
             { id: 'media', icon: ImageIcon, label: 'Photos' },
-            { id: 'orders', icon: History, label: 'Orders' },
+            { id: 'orders', icon: History, label: 'Chats & products' },
             { id: 'guide', icon: HelpCircle, label: 'Help' }
           ].map((item) => {
             const IconComp = item.icon;
-            const isActive = activeNav === item.id;
+            // The History icon is the chats/products toggle: one of the rail's own
+            // buttons, instead of a stray control floating over the header.
+            const isActive = item.id === 'orders' ? sidebarOpen : activeNav === item.id;
             return (
               <button
                 key={item.id}
-                onClick={() => setActiveNav(item.id)}
+                onClick={() => (item.id === 'orders' ? setSidebarOpen((v) => !v) : setActiveNav(item.id))}
                 title={item.label}
                 className={`w-9 h-9 rounded-full flex items-center justify-center transition-all cursor-pointer ${
                   isActive
