@@ -1,0 +1,13 @@
+/*
+ * Reset scoped to the agent surface only.
+ *
+ * Tailwind's preflight resets margins, borders and control styling on every
+ * element it can reach. Imported at the top level it would also hit the warm
+ * dashboard, wizard, review and login pages. Nesting it under `.agent-scope`
+ * keeps the reset inside the agent page, where the dark theme is the intended
+ * look, and leaves every existing page's CSS exactly as it was.
+ */
+
+.agent-scope {
+  @import "tailwindcss/preflight.css" layer(base);
+}

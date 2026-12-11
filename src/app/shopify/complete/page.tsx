@@ -1,3 +1,4 @@
+import "@/app/globals.css";
 import { redirect } from "next/navigation";
 
 import { PopupComplete } from "./popup-complete";

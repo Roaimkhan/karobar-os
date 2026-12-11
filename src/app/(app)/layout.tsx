@@ -1,3 +1,4 @@
+import "@/app/globals.css";
 import Link from "next/link";
 import { requireTenant } from "@/lib/tenancy";
 import { signOutAction } from "@/app/actions";
@@ -25,6 +26,14 @@ export default async function AppLayout({ children }: { children: React.ReactNod
             Karobar<span className="dot">.</span>OS
           </Link>
           <span className="badge">{hasOrg ? "workspace" : "no workspace"}</span>
+          {/*
+            Mode switch. Dashboard and agent are two routes, not two hidden states,
+            so the browser back button and deep links behave. The label always names
+            the DESTINATION: "Agent" here takes you to the agent surface.
+          */}
+          <Link href="/agent" className="mode-switch">
+            Agent
+          </Link>
           <div className="spacer" />
           {email ? <span className="muted small">{email}</span> : null}
           <form action={signOutAction}>

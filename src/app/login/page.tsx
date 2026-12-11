@@ -1,3 +1,4 @@
+import "@/app/globals.css";
 import { LoginForm } from "./login-form";
 import { publicAuthConfig } from "@/lib/auth/public-config";
 

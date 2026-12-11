@@ -1,0 +1,53 @@
+/*
+ * Agent surface styles — Tailwind v4, deliberately SCOPED.
+ *
+ * The rest of the app is hand-written CSS (warm parchment + clay) in globals.css.
+ * Tailwind's "preflight" is a reset that rewrites `margin`, `padding`, borders and
+ * button styling on EVERY element. Loaded globally it would restyle the dashboard,
+ * the wizard, the review page and login — the parts we must not break.
+ *
+ * So:
+ *   - theme + utilities are imported at the top level (they only apply to class
+ *     names, which the existing pages do not use)
+ *   - preflight is NOT imported here at all; it is loaded per-page through
+ *     `@import "tailwindcss/preflight.css"` inside a descendant selector in
+ *     agent-page.css, so the reset can never escape the agent surface
+ *   - `source(none)` disables automatic whole-tree scanning, and `@source`
+ *     narrows scanning to the agent routes only
+ */
+
+@layer theme, base, components, utilities;
+
+@import "tailwindcss/theme.css" layer(theme) source(none);
+@import "tailwindcss/utilities.css" layer(utilities) source(none);
+
+@source "./agent/**/*.{ts,tsx}";
+
+/*
+ * Base surface for the agent route.
+ *
+ * globals.css no longer loads here, so nothing sets the document background.
+ * Without this the page inherits the browser default white behind the translucent
+ * gradients, and the whole thing reads as washed out.
+ */
+.agent-scope {
+  min-height: 100vh;
+  background: #090a10;
+  color: #e2e8f0;
+  font-family:
+    "Plus Jakarta Sans",
+    ui-sans-serif,
+    system-ui,
+    -apple-system,
+    "Segoe UI",
+    Roboto,
+    sans-serif;
+  /* The surface owns its own scroll and never inherits the warm theme. */
+  isolation: isolate;
+}
+
+/* The design uses Urdu Nastaliq for the hero and prompt text. */
+.agent-scope .font-urdu-hero,
+.agent-scope .font-urdu-ui {
+  font-family: "Noto Nastaliq Urdu", "Plus Jakarta Sans", serif;
+}

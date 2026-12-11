@@ -399,3 +399,29 @@ tr:last-child td {
 .prose li {
   margin-bottom: 0.25em;
 }
+
+/* ---------------------------------------------------------------------------
+   Dashboard <-> Agent mode switch.
+   Deliberately shaped like `button.ghost` so the header stays visually uniform,
+   but it is an <a>, so it needs its own rule: `button.ghost` only matches buttons
+   and a bare <a class="ghost"> would fall back to the clay link colour.
+--------------------------------------------------------------------------- */
+.mode-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--ink-soft);
+  font-size: 0.875rem;
+  font-weight: 600;
+  text-decoration: none;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.mode-switch:hover {
+  background: #f3ece2;
+  color: var(--ink);
+  text-decoration: none;
+}
