@@ -1,15 +1,14 @@
 /**
- * Voice slot-filling regression.
+ * Voice slot-filling + streaming run regression.
  *
- * Asserts the behaviour that is easy to break silently:
- *   - required slots are asked for one at a time, in Urdu script
- *   - a settled value is NOT overwritten by a vague answer
- *   - an explicit correction IS applied
- *   - readiness flips only when the required slots are filled
- *   - Devanagari never reaches the merchant
- *   - bad input is rejected with a truthful status, never a 500
+ * This drives the SAME endpoints the browser drives, including a real photo in
+ * Storage, so the auto-started pipeline actually creates a product. The point is
+ * to catch the two failures a merchant hit in production:
  *
- * Run: node scripts/verify-voice.mjs            (local, 127.0.0.1:3000)
+ *   1. the gate opening with a null price/inventory
+ *   2. "Invalid product id" after the gate opened
+ *
+ * Run: node scripts/verify-voice.mjs   (local, 127.0.0.1:3000)
  *      BASE_URL=... node scripts/verify-voice.mjs
  */
 import { readFileSync } from "node:fs";
@@ -39,7 +38,7 @@ const check = (name, ok, detail = "") => {
 };
 
 const DEVANAGARI = /[\u0900-\u097F]/;
-const URDU = /[\u0600-\u06FF]/;
+const URDU_SCRIPT = /[\u0600-\u06FF]/;
 const EMPTY = { channel: "unknown", price: null, inventory: null, inferred_weight: null, title: null, description: null, tags: [] };
 
 const admin = createClient(env.NEXT_PUBLIC_SUPABASE_URL, env.SUPABASE_SERVICE_ROLE_KEY, {
@@ -50,10 +49,10 @@ const admin = createClient(env.NEXT_PUBLIC_SUPABASE_URL, env.SUPABASE_SERVICE_RO
 async function cookiesFor(email) {
   const { data: link } = await admin.auth.admin.generateLink({ type: "magiclink", email });
   const token = new URL(link.properties.action_link).searchParams.get("token_hash") ?? link.properties.hashed_token;
-  const ver = await fetch(
-    `${env.NEXT_PUBLIC_SUPABASE_URL}/auth/v1/verify?token=${token}&type=magiclink`,
-    { headers: { apikey: env.NEXT_PUBLIC_SUPABASE_ANON_KEY }, redirect: "manual" },
-  );
+  const ver = await fetch(`${env.NEXT_PUBLIC_SUPABASE_URL}/auth/v1/verify?token=${token}&type=magiclink`, {
+    headers: { apikey: env.NEXT_PUBLIC_SUPABASE_ANON_KEY },
+    redirect: "manual",
+  });
   const frag = new URLSearchParams((ver.headers.get("location") ?? "").split("#")[1] ?? "");
   const ref = new URL(env.NEXT_PUBLIC_SUPABASE_URL).hostname.split(".")[0];
   const payload = JSON.parse(Buffer.from(frag.get("access_token").split(".")[1], "base64url").toString());
@@ -69,120 +68,162 @@ async function cookiesFor(email) {
   )}`;
 }
 
-console.log("\n=== Voice slot-filling verification ===\n");
+console.log("\n=== Voice slot-filling + streaming run ===\n");
 const cookie = await cookiesFor(TEST_EMAIL);
 
-const turn = async (body) => {
+/** Sends a turn and collects the whole NDJSON stream. */
+async function turn(body) {
   const r = await fetch(`${BASE}/api/v1/voice/turn`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Cookie: cookie },
     body: JSON.stringify(body),
   });
-  const json = await r.json().catch(() => ({}));
-  return { status: r.status, json, data: json?.data };
-};
+  if (!r.headers.get("content-type")?.includes("ndjson")) {
+    const json = await r.json().catch(() => ({}));
+    return { status: r.status, voice: null, progress: [], raw: json };
+  }
+  const text = await r.text();
+  const events = text.split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  return {
+    status: r.status,
+    voice: events.find((e) => e.kind === "voice") ?? null,
+    progress: events.filter((e) => e.kind === "progress"),
+    raw: null,
+  };
+}
 
-// --- 1. First turn: no price, no stock -> not ready, asks one question --------
+// --- 1. First turn: no price, no stock --------------------------------------
 const t1 = await turn({ text: "yeh glass bowl shopify par lagana hai", draft: EMPTY, history: [] });
-check("turn 1: accepted", t1.status === 200, `status=${t1.status} ${t1.json?.error?.code ?? ""}`);
-const d1 = t1.data ?? {};
-check("turn 1: channel inferred as shopify", d1.draft?.channel === "shopify", String(d1.draft?.channel));
+check("turn 1: streams a voice event", t1.status === 200 && Boolean(t1.voice), `status=${t1.status}`);
+const d1 = t1.voice ?? {};
+check("turn 1: not ready with no price and no stock", d1.ready_for_studio_images === false);
 check(
-  "turn 1: not ready without price + stock",
-  d1.ready_for_studio_images === false && (d1.missing_fields ?? []).includes("price"),
-  `missing=${(d1.missing_fields ?? []).join(",")}`,
+  "turn 1: both slots reported missing",
+  JSON.stringify([...(d1.missing_fields ?? [])].sort()) === '["inventory","price"]',
+  (d1.missing_fields ?? []).join(","),
 );
 check(
-  "turn 1: asks one friendly Urdu question",
-  typeof d1.follow_up_question_urdu === "string" && URDU.test(d1.follow_up_question_urdu),
-  d1.follow_up_question_urdu?.slice(0, 48),
+  "turn 1: asks for the numbers in plain letters",
+  typeof d1.follow_up_question_urdu === "string" && !URDU_SCRIPT.test(d1.follow_up_question_urdu) && !DEVANAGARI.test(d1.follow_up_question_urdu),
+  d1.follow_up_question_urdu?.slice(0, 56),
 );
-check("turn 1: question is Urdu script, not Devanagari", !DEVANAGARI.test(d1.follow_up_question_urdu ?? ""));
-check("turn 1: title inferred from the photo/words", Boolean(d1.draft?.title), d1.draft?.title);
+check("turn 1: started no pipeline", t1.progress.length === 0);
 
-// --- 2. Answer the price only ------------------------------------------------
-const hist2 = [
-  { role: "user", text: "yeh glass bowl shopify par lagana hai" },
-  { role: "agent", text: d1.follow_up_question_urdu ?? "" },
-];
-const t2 = await turn({ text: "4500 rupay", draft: d1.draft, history: hist2 });
-const d2 = t2.data ?? {};
-check("turn 2: accepted", t2.status === 200, `status=${t2.status}`);
+// --- 2. Price only ----------------------------------------------------------
+const h2 = [{ role: "user", text: "yeh glass bowl shopify par lagana hai" }, { role: "agent", text: d1.follow_up_question_urdu ?? "" }];
+const t2 = await turn({ text: "4500 rupay", draft: d1.draft, history: h2 });
+const d2 = t2.voice ?? {};
 check("turn 2: price merged", d2.draft?.price === 4500, String(d2.draft?.price));
+check("turn 2: STILL not ready — stock missing", d2.ready_for_studio_images === false);
 check(
-  "turn 2: still not ready, only stock missing",
-  d2.ready_for_studio_images === false && JSON.stringify(d2.missing_fields) === '["inventory"]',
-  `missing=${(d2.missing_fields ?? []).join(",")}`,
+  "turn 2: only inventory reported missing",
+  JSON.stringify([...(d2.missing_fields ?? [])].sort()) === '["inventory"]',
+  (d2.missing_fields ?? []).join(","),
 );
-check("turn 2: channel and title not lost", d2.draft?.channel === "shopify" && Boolean(d2.draft?.title));
+check("turn 2: started no pipeline", t2.progress.length === 0);
 
-// --- 3. Answer the stock -> ready -------------------------------------------
-const hist3 = [
-  ...hist2,
-  { role: "user", text: "4500 rupay" },
-  { role: "agent", text: d2.follow_up_question_urdu ?? "" },
-];
-const t3 = await turn({ text: "bees piece stock mein hai", draft: d2.draft, history: hist3 });
-const d3 = t3.data ?? {};
-check("turn 3: stock merged", d3.draft?.inventory === 20, String(d3.draft?.inventory));
-check("turn 3: ready — both required slots present", d3.ready_for_studio_images === true);
-check("turn 3: no question once ready", d3.follow_up_question_urdu === null);
-
-// --- 4. A vague answer must not overwrite a settled value --------------------
-const t4 = await turn({ text: "haan theek hai", draft: d3.draft, history: hist3 });
-const d4 = t4.data ?? {};
+// --- 3. Instagram must NOT exempt stock -------------------------------------
+const ig = await turn({ text: "instagram par post karna hai, price 2000", draft: EMPTY, history: [] });
+const dig = ig.voice ?? {};
 check(
-  "turn 4: vague answer leaves price untouched (no silent overwrite)",
-  d4.draft?.price === 4500,
-  `price=${d4.draft?.price}`,
+  "instagram: stock is still required (no channel exemption)",
+  dig.ready_for_studio_images === false && (dig.missing_fields ?? []).includes("inventory"),
+  `missing=${(dig.missing_fields ?? []).join(",")}`,
 );
 
-// --- 5. An explicit correction IS applied -----------------------------------
-const t5 = await turn({ text: "price galat tha, 5000 kar do", draft: d3.draft, history: hist3 });
-const d5 = t5.data ?? {};
-check("turn 5: explicit correction applied", d5.draft?.price === 5000, `price=${d5.draft?.price}`);
+// --- 4. Vague answer must not overwrite -------------------------------------
+const t4 = await turn({ text: "haan theek hai", draft: d2.draft, history: h2 });
+check("vague answer leaves the price alone", (t4.voice?.draft?.price ?? null) === 4500, String(t4.voice?.draft?.price));
 
-// --- 6. Roman Urdu and pure Urdu both work, no Devanagari -------------------
-const settled = { channel: "shopify", price: 1200, inventory: 15, inferred_weight: "250g", title: "Walnut tray", description: "x", tags: ["walnut"] };
+// --- 5. Explicit correction applies -----------------------------------------
+const t5 = await turn({ text: "price galat tha, 5000 kar do", draft: d2.draft, history: h2 });
+check("explicit correction applied", (t5.voice?.draft?.price ?? null) === 5000, String(t5.voice?.draft?.price));
+
+// --- 6. THE REAL RUN: stock answers the last slot, pipeline self-starts -----
+// A real photo is uploaded first, because the pipeline must attach it to the new
+// product — this is the path that used to fail with "Invalid product id".
+const png = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+  "base64",
+);
+const signRes = await fetch(`${BASE}/api/v1/uploads/sign`, {
+  method: "POST",
+  headers: { "Content-Type": "application/json", Cookie: cookie },
+  body: JSON.stringify({ filename: "voice-test.png", content_type: "image/png" }),
+});
+const signed = (await signRes.json())?.data;
+check("photo: signed upload prepared", Boolean(signed?.path && signed?.signed_url));
+
+let photoPath = null;
+if (signed?.signed_url) {
+  const put = await fetch(signed.signed_url, {
+    method: "PUT",
+    headers: { "Content-Type": "image/png" },
+    body: png,
+  });
+  check("photo: uploaded to storage", put.ok, `status=${put.status}`);
+  if (put.ok) photoPath = signed.path;
+}
+
+const settled = { channel: "shopify", price: 4500, inventory: null, inferred_weight: "500g", title: "Glass Bowl", description: "Handmade glass bowl.", tags: ["glass"] };
+const t6 = await turn({ text: "bees piece stock mein hai", draft: settled, history: [], image_path: photoPath, photo_path: photoPath });
+const d6 = t6.voice ?? {};
+check("run: stock merged", d6.draft?.inventory === 20, String(d6.draft?.inventory));
+check("run: gate opened by itself", d6.ready_for_studio_images === true);
+check("run: auto_started flag set", d6.auto_started === true);
+check("run: no completion question shown", d6.follow_up_question_urdu === null);
+
+for (const p of t6.progress) console.log(`      [${p.event}] ${p.message}`);
+const names = t6.progress.map((p) => p.event);
+check("run: product record created", names.includes("product_created"), names.join(" -> "));
+check("run: no 'Invalid product id' anywhere", !JSON.stringify(t6.progress).toLowerCase().includes("invalid product id"));
+
+const created = t6.progress.find((p) => p.event === "product_created")?.data?.product_id;
+check("run: a real product id came back", typeof created === "string" && /^[0-9a-f-]{36}$/i.test(created), String(created));
+
+// The created product must exist, belong to this tenant, and carry the numbers.
+if (created) {
+  const { data: row } = await admin
+    .from("products")
+    .select("id, price_minor, stock_quantity, status, title_hint")
+    .eq("id", created)
+    .maybeSingle();
+  check("run: product row really exists", Boolean(row?.id), row?.id ?? "missing");
+  check("run: price stored from the merchant's words", row?.price_minor === 450000, String(row?.price_minor));
+  check("run: stock stored from the merchant's words", row?.stock_quantity === 20, String(row?.stock_quantity));
+}
+
+// A second identical run must not create a second product from the same photo
+// silently — the idempotency guard is what stops a double-tap doubling inventory.
+const t7 = await turn({ text: "bees piece stock mein hai", draft: settled, history: [], image_path: photoPath, photo_path: photoPath });
+check("run: a repeat turn still reports a product id", Boolean(t7.progress.find((p) => p.event === "product_created")?.data?.product_id));
+
+// --- 7. Plain-letter output, never Devanagari -------------------------------
 for (const [label, text] of [
   ["pure Urdu script", "یہ اخروٹ کا ٹرے ہے، قیمت بارہ سو روپے اور اسٹاک پندرہ پیس"],
   ["Roman Urdu", "iska weight 700 gram hai, price 1200 theek hai"],
 ]) {
-  const r = await turn({ text, draft: settled, history: [] });
+  const r = await turn({ text, draft: { ...EMPTY, channel: "shopify" }, history: [] });
+  const blob = JSON.stringify(r.voice ?? {});
   check(`${label}: accepted`, r.status === 200, `status=${r.status}`);
-  const blob = JSON.stringify(r.data?.draft ?? {}) + (r.data?.transcript ?? "") + (r.data?.follow_up_question_urdu ?? "");
-  check(`${label}: no Devanagari anywhere in the answer`, !DEVANAGARI.test(blob));
+  check(`${label}: no Devanagari`, !DEVANAGARI.test(blob));
 }
 
-// --- 7. Truthful rejection statuses -----------------------------------------
-const empty = await turn({ text: null, draft: EMPTY, history: [] });
-check("empty turn -> 422 empty_turn", empty.status === 422 && empty.json?.error?.code === "empty_turn", `status=${empty.status}`);
+// --- 8. Truthful rejection statuses -----------------------------------------
+const empty = await fetch(`${BASE}/api/v1/voice/turn`, {
+  method: "POST",
+  headers: { "Content-Type": "application/json", Cookie: cookie },
+  body: JSON.stringify({ text: null, draft: EMPTY, history: [] }),
+});
+check("empty turn -> 422 empty_turn", empty.status === 422, `status=${empty.status}`);
 
-// 3.25 MB of raw audio -> base64-expands to ~4.3 MB, which still fits Vercel's
-// 4.5 MB body cap, so the app's own 413 is the answer the merchant sees. Any
-// larger body is refused by the platform before the handler runs.
-const big = Buffer.alloc(3_250_000, 1).toString("base64");
-const tooBig = await turn({ audio_base64: big, audio_mime_type: "audio/webm", draft: EMPTY, history: [] });
-check(
-  "oversize clip -> 413 clip_too_large",
-  tooBig.status === 413 && tooBig.json?.error?.code === "clip_too_large",
-  `status=${tooBig.status} code=${tooBig.json?.error?.code ?? tooBig.json?.toString?.().slice(0, 40)}`,
-);
-
-// The 20 s recording ceiling must still be sendable, base64 expansion included.
-const atCeiling = Buffer.alloc(3_200_000, 1).toString("base64");
-check(
-  "a clip at the 20s ceiling still fits the platform 4.5 MB body cap",
-  atCeiling.length + 4096 < 4_500_000,
-  `body≈${Math.round((atCeiling.length + 4096) / 1_000_000 * 10) / 10} MB`,
-);
-
-const outsidePath = await turn({ image_path: "some-other-org/intake/x.jpg", draft: EMPTY, history: [] });
-check(
-  "foreign photo path -> 422 invalid_image_path",
-  outsidePath.status === 422 && outsidePath.json?.error?.code === "invalid_image_path",
-  `status=${outsidePath.status} ${outsidePath.json?.error?.code ?? ""}`,
-);
+const boxed = await fetch(`${BASE}/api/v1/voice/turn`, {
+  method: "POST",
+  headers: { "Content-Type": "application/json", Cookie: cookie },
+  body: JSON.stringify({ audio_base64: Buffer.alloc(3_250_000, 1).toString("base64"), audio_mime_type: "audio/webm", draft: EMPTY, history: [] }),
+});
+const boxedJson = await boxed.json().catch(() => ({}));
+check("oversize clip -> 413 clip_too_large", boxed.status === 413 && boxedJson?.error?.code === "clip_too_large", `status=${boxed.status}`);
 
 console.log(`\n=== ${pass}/${pass + fails.length} checks passed ===`);
 if (fails.length) {

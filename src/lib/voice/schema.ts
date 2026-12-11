@@ -110,13 +110,15 @@ export function evaluateReadiness(draft: DraftListing): {
 } {
   const missing: Array<"price" | "inventory" | "channel"> = [];
 
-  if (draft.channel === "unknown") missing.push("channel");
-
-  // Price and stock are what make a Shopify product actually sellable, so they
-  // are required there. Instagram has no stock concept, so only price applies.
-  const needsStock = draft.channel !== "instagram";
+  // Price and stock are ALWAYS required, on every channel.
+  //
+  // Stock used to be skipped for Instagram, which meant one wrong channel guess
+  // was enough to get a Shopify listing created with no inventory at all. The
+  // channel does not change the fact that a physical product has a stock count,
+  // so there is no exemption any more. This is the only place readiness is
+  // decided, and it reads the merged draft, never the model's own boolean.
   if (draft.price === null) missing.push("price");
-  if (needsStock && draft.inventory === null) missing.push("inventory");
+  if (draft.inventory === null) missing.push("inventory");
 
   return { missing, ready: missing.length === 0 };
 }

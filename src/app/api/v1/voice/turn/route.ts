@@ -15,6 +15,8 @@ import {
   type ChatTurn,
 } from "@/lib/voice/schema";
 import { VOICE_SYSTEM_PROMPT, draftBlock, historyBlock } from "@/lib/voice/prompt";
+import { runListingPipeline } from "@/lib/voice/pipeline";
+import { encodeEvent, type VoiceStreamEvent } from "@/lib/voice/events";
 
 /**
  * POST /api/v1/voice/turn
@@ -32,7 +34,7 @@ import { VOICE_SYSTEM_PROMPT, draftBlock, historyBlock } from "@/lib/voice/promp
  *     that claims ready:true with a null price cannot open the studio-image gate)
  */
 export const dynamic = "force-dynamic";
-export const maxDuration = 60;
+export const maxDuration = 300;
 
 /**
  * Vercel caps a serverless request body at 4.5 MB and rejects anything larger
@@ -56,6 +58,11 @@ const Body = z.object({
   audio_mime_type: z.string().max(80).nullable().default(null),
   /** Free-typed prompt, so the flow is usable without a microphone. */
   text: z.string().trim().max(2000).nullable().default(null),
+  /**
+   * Storage path of the photo, repeated here even though it is also sent as
+   * `image_path`, because the pipeline needs to attach it to the new product.
+   */
+  photo_path: z.string().trim().max(400).nullable().default(null),
   draft: z
     .object({
       channel: z.enum(["shopify", "instagram", "unknown"]).default("unknown"),
@@ -204,7 +211,7 @@ export async function POST(req: Request) {
           model = retry.model;
         }
       } catch {
-        // Keep the first answer; the fallback question below is clean Urdu.
+        // Keep the first answer; the fallback question below is always usable.
       }
     }
 
@@ -223,25 +230,65 @@ export async function POST(req: Request) {
         ? fallbackQuestion(missing)
         : modelQuestion;
 
-    const body = {
-      data: {
-        transcript: turn.data.transcript,
-        draft,
-        missing_fields: missing,
-        // Recomputed, never taken from the model.
-        ready_for_studio_images: ready,
-        follow_up_question_urdu: followUp,
-        conflicts,
-        model,
-      },
-      request_id: requestId,
-    };
+    // --- Stream ------------------------------------------------------------
+    // The answer is NDJSON: the turn first (so the chat can render immediately),
+    // then one line per pipeline step when the gate opens. A plain JSON body
+    // could not do both without making the merchant wait 40s for the first byte.
+    const stream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        const send = (event: VoiceStreamEvent) =>
+          controller.enqueue(new TextEncoder().encode(encodeEvent(event)));
 
-    return NextResponse.json(body, { status: 200, headers: { "X-Request-Id": requestId } });
+        try {
+          send({
+            kind: "voice",
+            transcript: turn.data.transcript,
+            draft,
+            missing_fields: missing,
+            // Recomputed from the merged draft, never taken from the model.
+            ready_for_studio_images: ready,
+            follow_up_question_urdu: followUp,
+            conflicts,
+            model,
+            auto_started: ready && Boolean(input.photo_path),
+          });
+
+          // Once both numbers exist the run starts on its own. The merchant is
+          // never asked to press a button to generate studio images.
+          if (ready && input.photo_path) {
+            for await (const event of runListingPipeline({
+              orgId: tenant.orgId,
+              userId: tenant.userId,
+              draft,
+              photoPath: input.photo_path,
+            })) {
+              send({ kind: "progress", ...event });
+            }
+          }
+        } catch (err) {
+          console.error("[voice/turn] stream", requestId, err);
+          send({
+            kind: "progress",
+            event: "error",
+            message: "The run stopped unexpectedly. Your product is saved — open it from Products.",
+          });
+        } finally {
+          controller.close();
+        }
+      },
+    });
+
+    return new Response(stream, {
+      status: 200,
+      headers: {
+        "Content-Type": "application/x-ndjson; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        "X-Accel-Buffering": "no",
+        "X-Request-Id": requestId,
+      },
+    });
   } catch (err) {
     console.error("[voice/turn]", requestId, err);
-    // A 503 from the provider is not a bug in this app, so say so plainly
-    // instead of hiding it behind "Something went wrong".
     // A provider-side rejection of the clip/photo is the merchant's input, not a
     // server crash — report it as such instead of a generic 500.
     if (err instanceof GeminiError && err.code === "bad_request") {
@@ -291,11 +338,12 @@ function looksLikeCorrection(text: string): boolean {
  * thing ourselves guarantees the loop can always continue.
  */
 function fallbackQuestion(missing: Array<"price" | "inventory" | "channel">): string {
-  if (missing.includes("channel")) return "کیا آپ یہ پروڈکٹ Shopify پر لگانا چاہتے ہیں یا Instagram پر؟";
+  // Roman Urdu in English letters: the merchant may speak Urdu, but this text is
+  // read on a screen, and English letters are what the rest of the UI uses.
   if (missing.includes("price") && missing.includes("inventory")) {
-    return "اس پروڈکٹ کی قیمت اور کتنے پیس موجود ہیں، بتا دیں؟";
+    return "Is product ki price kitni hai aur kitne pieces stock mein hain?";
   }
-  if (missing.includes("price")) return "اس پروڈکٹ کی قیمت کتنی رکھنی ہے؟";
-  if (missing.includes("inventory")) return "اس پروڈکٹ کے کتنے پیس موجود ہیں؟";
-  return "براہ کرم تفصیل دوبارہ بتا دیں۔";
+  if (missing.includes("price")) return "Is product ki price kitni rakhni hai?";
+  if (missing.includes("inventory")) return "Is product ke kitne pieces stock mein hain?";
+  return "Kya aap yeh product Shopify par lagana chahte hain ya Instagram par?";
 }

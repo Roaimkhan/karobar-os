@@ -311,28 +311,15 @@ const AuraPortraitArt = () => (
 // MAIN APPLICATION COMPONENT
 // ============================================================================
 
-/**
- * Turns a human weight ("350 g", "1.2 kg", "نصف کلو") into grams.
- * Returns undefined rather than guessing when it cannot parse it — a fabricated
- * shipping weight is worse than none.
- */
-function gramsFromWeight(value: string | null): number | undefined {
-  if (!value) return undefined;
-  const m = value.toLowerCase().match(/([0-9]+(?:\.[0-9]+)?)\s*(kg|kilo|kgs|g|gram|grams|gm)?/);
-  if (!m) return undefined;
-  const n = Number.parseFloat(m[1]);
-  if (!Number.isFinite(n) || n <= 0) return undefined;
-  const unit = m[2] ?? 'g';
-  const grams = unit.startsWith('k') ? n * 1000 : n;
-  return Math.round(grams) > 0 ? Math.round(grams) : undefined;
-}
-
 export default function AgentSurface({
   storeConnected,
+  storeNeedsRenewal,
   workspaceLabel,
   initialPhotoName,
 }: {
   storeConnected: boolean;
+  /** Connected before, but the credentials need renewing — not the same as none. */
+  storeNeedsRenewal: boolean;
   workspaceLabel: string;
   initialPhotoName: string | null;
 }) {
@@ -367,12 +354,21 @@ export default function AgentSurface({
   const chunksRef = useRef<Blob[]>([]);
   const stopTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+
+  // Streaming run state. The gate opening starts these on its own, so the UI
+  // only has to render what the server reports — it never triggers the run.
+  const [runActive, setRunActive] = useState(false);
+  const [studioImages, setStudioImages] = useState<string[]>([]);
+  const [createdProductId, setCreatedProductId] = useState<string | null>(null);
+  const [shopifyAdminUrl, setShopifyAdminUrl] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  // Placeholders stay in plain letters: they sit in the same bar the merchant
+  // types into, and the whole surface is read in English letters now.
   const placeholders = [
-    'پہلے (+) سے تصویر لگائیں، پھر بول کر قیمت بتائیں...',
-    'تصویر اپلوڈ کریں اور اردو میں بولیں...',
-    'Bol kar price batayein aur Shopify + IG par lagayein...'
+    'Attach a photo with (+), then say the price and stock...',
+    'Upload the photo, then speak your price in Urdu or English...',
+    'Bol kar price batayein aur Shopify + IG par lagayein...',
   ];
 
   // Rotate accessible Urdu + Roman Urdu hints in the central bar
@@ -403,6 +399,14 @@ export default function AgentSurface({
    * request shape already accepts `audio_base64`, so capture can be added without
    * touching this function or the server.
    */
+  /**
+   * One streaming turn.
+   *
+   * The server answers with NDJSON: a `voice` line with the merged draft and the
+   * next question, then one `progress` line per step of the listing run when the
+   * gate opens. We render as we read, so the merchant sees the copy and the studio
+   * images appear instead of watching a spinner.
+   */
   const sendTurn = async (text: string, audio?: { base64: string; mimeType: string }) => {
     const trimmed = text.trim();
     if (!trimmed && !attachedPhoto && !audio) return;
@@ -412,10 +416,7 @@ export default function AgentSurface({
     setNotice(null);
 
     const history = [...chat];
-    setChat([
-      ...history,
-      { role: 'user', text: trimmed || (audio ? '🎤 (voice answer)' : '(photo attached)') },
-    ]);
+    setChat([...history, { role: 'user', text: trimmed || (audio ? '(voice answer)' : '(photo attached)') }]);
 
     try {
       const res = await fetch('/api/v1/voice/turn', {
@@ -424,8 +425,10 @@ export default function AgentSurface({
         body: JSON.stringify({
           text: trimmed || null,
           // The photo travels as a storage path when we have one, so the server
-          // can enforce that it belongs to this workspace.
+          // can enforce that it belongs to this workspace, and the pipeline can
+          // attach that same object to the product it creates.
           image_path: photoPath,
+          photo_path: photoPath,
           image_inline_base64: null,
           audio_base64: audio?.base64 ?? null,
           audio_mime_type: audio?.mimeType ?? null,
@@ -433,34 +436,74 @@ export default function AgentSurface({
           history,
         }),
       });
-      const json = await res.json();
+
       if (!res.ok) {
+        const json = await res.json().catch(() => ({}));
         throw new Error(json?.error?.message ?? 'The agent could not answer that.');
       }
+      if (!res.body) throw new Error('The agent sent no data. Please try again.');
 
-      const data = json.data;
-      setDraft(data.draft);
-      setMissingFields(data.missing_fields ?? []);
-      setReady(Boolean(data.ready_for_studio_images));
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
 
-      const agentText =
-        data.follow_up_question_urdu ??
-        (data.ready_for_studio_images
-          ? 'سب کچھ مل گیا ہے — اب اسٹوڈیو تصویریں بنانے کے لیے تیار ہوں۔'
-          : 'براہ کرم تفصیل دوبارہ بتا دیں۔');
-      setChat((prev) => [...prev, { role: 'agent', text: agentText }]);
+      const handleLine = (line: string) => {
+        if (!line.trim()) return;
+        let event: any;
+        try {
+          event = JSON.parse(line);
+        } catch {
+          return;
+        }
+
+        if (event.kind === 'voice') {
+          setDraft(event.draft);
+          setMissingFields(event.missing_fields ?? []);
+          setReady(Boolean(event.ready_for_studio_images));
+
+          // The question is CHAT TEXT. It is never spoken, and it is shown in
+          // plain letters rather than being converted into Urdu script.
+          const agentText: string = event.ready_for_studio_images
+            ? event.auto_started
+              ? 'Price and stock noted — starting the studio images and the listing now.'
+              : 'Price and stock noted.'
+            : (event.follow_up_question_urdu ?? 'Please say that again.');
+          setChat((prev) => [...prev, { role: 'agent', text: agentText }]);
+          setThinking(false);
+          return;
+        }
+
+        if (event.kind === 'progress') {
+          setRunActive(event.event !== 'done' && event.event !== 'error');
+          setChat((prev) => [...prev, { role: 'agent', text: event.message }]);
+
+          if (event.event === 'images_ready' && Array.isArray(event.data?.image_urls)) {
+            setStudioImages(event.data.image_urls as string[]);
+          }
+          if (event.data?.product_id) setCreatedProductId(String(event.data.product_id));
+          if (event.data?.admin_url) setShopifyAdminUrl(String(event.data.admin_url));
+          if (event.event === 'error') setTurnError(event.message);
+        }
+      };
+
+      // NDJSON can split mid-line across chunks, so only whole lines are parsed.
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+        lines.forEach(handleLine);
+      }
+      if (buffer.trim()) handleLine(buffer);
     } catch (err) {
       setTurnError(err instanceof Error ? err.message : 'The agent could not answer that.');
     } finally {
       setThinking(false);
+      setRunActive(false);
     }
   };
 
-  /**
-   * The mic button. Capture is not implemented yet, so rather than faking a
-   * recording it asks for the same information by text — the loop, the slots and
-   * the gate are all real, only the microphone is missing.
-   */
   /**
    * Real microphone capture. Records a short clip (hard stop at 20 s, matching
    * the server's 6 MB ceiling), then sends it to the turn endpoint as inline
@@ -625,61 +668,6 @@ export default function AgentSurface({
     }
   };
 
-  /**
-   * Creates the product from the merged draft and starts studio generation.
-   *
-   * STRICTLY GATED: the existing product pipeline — which creates the product,
-   * runs the listing agent and generates the studio shots — is only reached when
-   * the agent says every required slot is filled. The gate is enforced here AND
-   * by the server (evaluateReadiness runs on the merged draft), so a stale client
-   * cannot start a half-specified listing.
-   *
-   * Once created, the merchant is taken to the normal review page, which already
-   * handles approval, the Shopify draft and publishing.
-   */
-  const finishToListing = async () => {
-    if (!ready || draft.price === null) return;
-    if (draft.channel !== 'instagram' && draft.inventory === null) return;
-
-    setThinking(true);
-    setTurnError(null);
-    try {
-      const createRes = await fetch('/api/v1/products', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID() },
-        body: JSON.stringify({
-          title_hint: draft.title ?? 'New product',
-          description_facts: draft.description ?? undefined,
-          materials: draft.tags ?? [],
-          price_minor: Math.round(draft.price * 100),
-          stock_quantity: draft.inventory ?? undefined,
-          weight_grams: gramsFromWeight(draft.inferred_weight),
-          source_image_path: photoPath ?? undefined,
-        }),
-      });
-      const created = await createRes.json();
-      if (!createRes.ok) throw new Error(created?.error?.message ?? 'Could not create the product.');
-
-      const productId = created.data.id as string;
-
-      // Same preview endpoint the wizard uses: listing copy + studio shots.
-      const previewRes = await fetch(`/api/v1/products/${productId}/preview`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID() },
-        body: JSON.stringify({ force_regenerate: false }),
-      });
-      const preview = await previewRes.json();
-      if (!previewRes.ok) {
-        throw new Error(preview?.error?.message ?? 'The studio images could not be generated.');
-      }
-
-      router.push(`/products/${productId}`);
-    } catch (err) {
-      setTurnError(err instanceof Error ? err.message : 'Something went wrong.');
-    } finally {
-      setThinking(false);
-    }
-  };
 
   return (
     <div
@@ -807,8 +795,11 @@ export default function AgentSurface({
           </div>
         </div>
 
-        {/* Top-Center Navigation Option When Store Is Connected (Dashboard <-> Agent) */}
-        {storeConnected && (
+        {/* Top-Center Navigation Option (Dashboard <-> Agent).
+            Shown whenever a store row exists, including one whose credentials
+            need renewing — otherwise a stale token strands the merchant on this
+            page with no way back to the dashboard. */}
+        {(storeConnected || storeNeedsRenewal) && (
           <div className="flex items-center justify-center">
             <Link
               href="/dashboard"
@@ -821,14 +812,14 @@ export default function AgentSurface({
 
         {/* Top-Right Indigo Pill Matching Screenshot's "Upgrade" Pill */}
         <div className="flex items-center gap-2.5">
-          {storeConnected ? (
+          {storeConnected || storeNeedsRenewal ? (
             <Link
               href="/dashboard"
-              title="Manage the store connection"
+              title={storeNeedsRenewal ? "Reconnect your Shopify store" : "Manage the store connection"}
               className="px-4 py-2 rounded-full bg-[#38437a] hover:bg-[#445191] text-white text-xs sm:text-sm font-semibold flex items-center gap-2 shadow-[0_6px_20px_rgba(56,67,122,0.45)] border border-indigo-300/20 transition-all cursor-pointer"
             >
               <X className="w-3.5 h-3.5 text-indigo-200" />
-              <span>Manage Store</span>
+              <span>{storeNeedsRenewal ? 'Reconnect Store' : 'Manage Store'}</span>
             </Link>
           ) : (
             <Link
@@ -1010,7 +1001,7 @@ export default function AgentSurface({
             </p>
 
             {/* Face 1 (Store Not Connected) vs Face 2 (Store Connected) */}
-            {!storeConnected ? (
+            {!storeConnected && !storeNeedsRenewal ? (
               <div className="mt-5 mb-4 flex flex-col items-center">
                 <Link
                   href="/dashboard"
@@ -1328,15 +1319,14 @@ export default function AgentSurface({
                             className={
                               turn.role === 'user'
                                 ? 'ml-auto max-w-[85%] rounded-2xl rounded-br-md bg-[#2a3050] px-3.5 py-2 text-[12.5px] text-slate-100'
-                                : 'mr-auto max-w-[90%] rounded-2xl rounded-bl-md bg-white/[0.06] border border-white/10 px-3.5 py-2 text-[12.5px] text-slate-200 font-urdu-ui'
+                                : 'mr-auto max-w-[90%] rounded-2xl rounded-bl-md bg-white/[0.06] border border-white/10 px-3.5 py-2 text-[12.5px] text-slate-200'
                             }
-                            dir={turn.role === 'agent' ? 'auto' : undefined}
                           >
                             {turn.text}
                           </div>
                         ))}
                         {thinking && (
-                          <div className="mr-auto text-[11.5px] text-slate-400 px-1">سوچ رہا ہوں…</div>
+                          <div className="mr-auto text-[11.5px] text-slate-400 px-1">Thinking…</div>
                         )}
                         {/* The follow-up question is the whole point of the flow, so
                             always keep the newest turn in view. */}
@@ -1384,27 +1374,66 @@ export default function AgentSurface({
                     )}
 
                     {/*
-                      The gate. Studio images and the Shopify upload are only
-                      reachable once the server recomputed readiness from the
-                      MERGED draft — not because the model claimed it was ready.
+                      No button lives here any more.
+
+                      The pipeline starts on its own the moment the last required
+                      number is in, which is what the merchant expects: they said
+                      the stock, so the machine gets on with it. This area only
+                      reports what is happening, and shows the result.
                     */}
-                    {ready ? (
-                      <button
-                        type="button"
-                        onClick={() => void finishToListing()}
-                        disabled={thinking}
-                        className="w-full rounded-2xl bg-gradient-to-r from-[#4f5bd5] to-[#6d5bd0] hover:from-[#5a67e0] hover:to-[#7a67dd] text-white text-[13px] font-bold py-2.5 shadow-[0_10px_28px_rgba(79,91,213,0.45)] transition-all disabled:opacity-60 cursor-pointer"
-                      >
-                        {thinking ? 'شروع کر رہا ہوں…' : 'Generate studio images & create listing →'}
-                      </button>
-                    ) : (
+                    {runActive && (
+                      <div className="flex items-center gap-2 px-1 py-2 text-[11.5px] text-slate-300">
+                        <span className="w-3 h-3 rounded-full border-2 border-slate-500 border-t-transparent animate-spin" />
+                        Working on it…
+                      </div>
+                    )}
+
+                    {studioImages.length > 0 && (
+                      <div className="mb-3">
+                        <p className="text-[11px] text-slate-400 mb-1.5 px-1">
+                          Studio images ({studioImages.length})
+                        </p>
+                        <div className="flex gap-2 overflow-x-auto pb-1">
+                          {studioImages.map((src, i) => (
+                            // eslint-disable-next-line @next/next/no-img-element
+                            <img
+                              key={i}
+                              src={src}
+                              alt={`Studio image ${i + 1}`}
+                              className="h-20 w-20 rounded-xl object-cover border border-white/15 shrink-0"
+                            />
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {!ready && missingFields.length > 0 && (
                       <p className="text-[11px] text-slate-400 px-1">
-                        {missingFields.length > 0
-                          ? `Studio images unlock once the agent knows the ${missingFields
-                              .map((f) => (f === 'inventory' ? 'stock' : f))
-                              .join(' and ')}.`
-                          : 'Attach the product photo to run studio images and create the draft listing.'}
+                        {`The agent still needs the ${missingFields
+                          .map((f) => (f === 'inventory' ? 'stock count' : f))
+                          .join(' and ')} before it can start.`}
                       </p>
+                    )}
+
+                    {ready && !runActive && createdProductId && (
+                      <div className="flex flex-wrap gap-2">
+                        <a
+                          href={`/products/${createdProductId}`}
+                          className="flex-1 text-center rounded-2xl bg-white/[0.08] hover:bg-white/[0.14] border border-white/15 text-white text-[12.5px] font-semibold py-2.5 transition-colors"
+                        >
+                          Open the product
+                        </a>
+                        {shopifyAdminUrl && (
+                          <a
+                            href={shopifyAdminUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="flex-1 text-center rounded-2xl bg-[#2f7d4f]/25 hover:bg-[#2f7d4f]/40 border border-emerald-300/30 text-emerald-100 text-[12.5px] font-semibold py-2.5 transition-colors"
+                          >
+                            View Shopify draft
+                          </a>
+                        )}
+                      </div>
                     )}
                   </div>
                 )}

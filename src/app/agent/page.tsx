@@ -23,6 +23,13 @@ export const dynamic = "force-dynamic";
 
 export default async function AgentPage() {
   let storeConnected = false;
+  /**
+   * A store that was connected but whose credentials need renewing is NOT the
+   * same as "no store". Treating them the same hid the entire prompt bar behind
+   * a "Connect Your Shopify Store" button for a merchant who had already
+   * connected, which is a dead end: there is nothing for them to fix here.
+   */
+  let storeNeedsRenewal = false;
   let tenantLabel = "Workspace";
   let latestPhotoName: string | null = null;
 
@@ -33,6 +40,7 @@ export default async function AgentPage() {
     try {
       const store = await requireStore(tenant);
       storeConnected = store.connection_status === "connected";
+      storeNeedsRenewal = !storeConnected;
     } catch (err) {
       if (!(err instanceof AppError && err.code === "no_store")) throw err;
     }
@@ -77,6 +85,7 @@ export default async function AgentPage() {
     <div className="agent-scope">
       <AgentSurface
         storeConnected={storeConnected}
+        storeNeedsRenewal={storeNeedsRenewal}
         workspaceLabel={tenantLabel}
         initialPhotoName={latestPhotoName}
       />
