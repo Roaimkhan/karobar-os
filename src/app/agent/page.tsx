@@ -5,6 +5,7 @@ import Link from "next/link";
 import { requireTenant, requireStore } from "@/lib/tenancy";
 import { AppError } from "@/lib/errors";
 import { adminClient } from "@/lib/supabase/admin";
+import { shopifyConnectConfig } from "@/lib/shopify/connect-config";
 import AgentSurface from "./agent-surface";
 
 /**
@@ -30,6 +31,8 @@ export default async function AgentPage() {
    * connected, which is a dead end: there is nothing for them to fix here.
    */
   let storeNeedsRenewal = false;
+  let storeId: string | null = null;
+  let defaultShop: string | null = null;
   let tenantLabel = "Workspace";
   let latestPhotoName: string | null = null;
 
@@ -40,6 +43,8 @@ export default async function AgentPage() {
     try {
       const store = await requireStore(tenant);
       storeConnected = store.connection_status === "connected";
+      storeId = store.id;
+      defaultShop = store.shop_domain ?? null;
       storeNeedsRenewal = !storeConnected;
     } catch (err) {
       if (!(err instanceof AppError && err.code === "no_store")) throw err;
@@ -85,6 +90,10 @@ export default async function AgentPage() {
     <div className="agent-scope">
       <AgentSurface
         storeConnected={storeConnected}
+        storeId={storeId}
+        defaultShop={defaultShop}
+        oauthReady={shopifyConnectConfig().oauthReady}
+        oauthBlockedReason={shopifyConnectConfig().blockedReason}
         storeNeedsRenewal={storeNeedsRenewal}
         workspaceLabel={tenantLabel}
         initialPhotoName={latestPhotoName}

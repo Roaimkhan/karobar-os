@@ -34,6 +34,7 @@ import {
   Camera
 } from 'lucide-react';
 import ShopifyStudioCard from '@/components/shopify-studio-card';
+import { disconnectStoreAction } from '@/app/actions';
 
 // ============================================================================
 // CUSTOM SVG LOGOS & 3D-STYLE STICKERS (MATCHING REFERENCE AESTHETIC)
@@ -328,23 +329,125 @@ function Pill({ label, tone = 'slate' }: { label: string; tone?: 'slate' | 'indi
 }
 
 /** Variation labels, in the order the studio shots are generated. */
-// index 0 is the merchant's own upload — the pipeline stages it first — so it is
-// labelled as such rather than being passed off as a generated angle.
-const STUDIO_LABELS = ['Your photo', 'Front angle', 'Plain surface', 'Close-up'];
+// Only the three generated shots are staged, in generation order.
+const STUDIO_LABELS = ['Plain studio', 'Lifestyle', 'Close-up'];
 
 export default function AgentSurface({
   storeConnected,
   storeNeedsRenewal,
+  storeId,
+  defaultShop,
+  oauthReady,
+  oauthBlockedReason,
   workspaceLabel,
   initialPhotoName,
 }: {
   storeConnected: boolean;
   /** Connected before, but the credentials need renewing — not the same as none. */
   storeNeedsRenewal: boolean;
+  storeId: string | null;
+  /** Known .myshopify.com handle, prefilled in the connect field. */
+  defaultShop: string | null;
+  oauthReady: boolean;
+  oauthBlockedReason: string | null;
   workspaceLabel: string;
   initialPhotoName: string | null;
 }) {
   const router = useRouter();
+  // --- Store connection, right from the header -------------------------------
+  // Same mechanics as the dashboard card: window.open must happen synchronously
+  // inside the click, then the popup is navigated to the OAuth install route.
+  const [storeMenuOpen, setStoreMenuOpen] = useState(false);
+  const [shopHandle, setShopHandle] = useState(defaultShop ?? '');
+  const [storeBusy, setStoreBusy] = useState<'idle' | 'connecting' | 'disconnecting'>('idle');
+  const [storeMessage, setStoreMessage] = useState<string | null>(null);
+  const [storeError, setStoreError] = useState<string | null>(null);
+
+  useEffect(() => {
+    // A connection that finished in the popup lands in the DB and on reload.
+    function done(data: unknown) {
+      const msg = data as { type?: string; status?: string; shop?: string | null } | null;
+      if (!msg || msg.type !== 'karobar:shopify') return;
+      setStoreBusy('idle');
+      if (msg.status === 'connected') {
+        setStoreMessage(`Connected ${msg.shop ?? 'your store'}.`);
+        router.refresh();
+      }
+    }
+    function onMessage(e: MessageEvent) {
+      done(e.data);
+    }
+    function onStorage(e: StorageEvent) {
+      if (e.key !== 'karobar:shopify:result' || !e.newValue) return;
+      try {
+        done(JSON.parse(e.newValue));
+      } catch {
+        /* malformed, ignore */
+      }
+    }
+    window.addEventListener('message', onMessage);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener('message', onMessage);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, [router]);
+
+  const connectStore = () => {
+    setStoreError(null);
+    setStoreMessage(null);
+    const target = shopHandle.trim();
+    if (!target) {
+      setStoreError('Enter your store address, e.g. your-shop.myshopify.com');
+      return;
+    }
+    // Synchronous open — an await before this line gets the popup blocked.
+    const popup = window.open('', 'karobar-shopify-connect', 'width=560,height=720,menubar=no,toolbar=no');
+    if (!popup) {
+      setStoreError('Your browser blocked the popup. Allow popups, then try again.');
+      return;
+    }
+    try {
+      popup.document.write(
+        '<!doctype html><title>Connecting…</title><body style="font-family:ui-sans-serif,system-ui;display:grid;place-items:center;height:100vh;margin:0;background:#0b0d16;color:#e2e8f0"><p style="font-size:15px">Opening Shopify…</p></body>',
+      );
+    } catch {
+      /* harmless */
+    }
+    setStoreBusy('connecting');
+    popup.location.href = `/api/v1/shopify/install?${new URLSearchParams({ shop: target, popup: '1' }).toString()}`;
+
+    const timer = setInterval(() => {
+      if (!popup.closed) return;
+      clearInterval(timer);
+      setStoreBusy('idle');
+      // Shopify severs window.opener, so a missing message is not a failure:
+      // re-read the server state instead of guessing.
+      setStoreMessage('Checking the connection…');
+      router.refresh();
+    }, 700);
+  };
+
+  const disconnectStore = async () => {
+    if (!storeId) return;
+    setStoreError(null);
+    setStoreMessage(null);
+    setStoreBusy('disconnecting');
+    try {
+      const fd = new FormData();
+      fd.set('storeId', storeId);
+      const result = await disconnectStoreAction({}, fd);
+      if (result?.error) throw new Error(result.error);
+      setStoreMessage(result?.ok ?? 'Store disconnected.');
+      setStoreMenuOpen(false);
+      router.refresh();
+    } catch (err) {
+      setStoreError(err instanceof Error ? err.message : 'Could not disconnect the store.');
+    } finally {
+      setStoreBusy('idle');
+    }
+  };
+
   const [activeMode, setActiveMode] = useState('voice'); // 'voice' | 'chat' | 'task'
   const [selectedChannel, setSelectedChannel] = useState('both'); // 'both' | 'shopify' | 'instagram'
   const [channelMenuOpen, setChannelMenuOpen] = useState(false);
@@ -1142,26 +1245,114 @@ export default function AgentSurface({
           </div>
         )}
 
-        {/* Top-Right Indigo Pill Matching Screenshot's "Upgrade" Pill */}
-        <div className="flex items-center gap-2.5">
+        {/* Top-Right: the store connection itself, not a link to another page.
+            Connected -> Disconnect. Not connected -> a small address field and
+            Connect, using the same OAuth install route the dashboard uses. */}
+        <div className="flex items-center gap-2.5 relative">
           {storeConnected || storeNeedsRenewal ? (
-            <Link
-              href="/dashboard"
-              title={storeNeedsRenewal ? "Reconnect your Shopify store" : "Manage the store connection"}
+            <button
+              type="button"
+              onClick={() => {
+                setStoreMenuOpen((v) => !v);
+                setStoreError(null);
+                setStoreMessage(null);
+              }}
+              title={storeNeedsRenewal ? 'This connection needs renewing' : 'Manage the store connection'}
               className="px-4 py-2 rounded-full bg-[#38437a] hover:bg-[#445191] text-white text-xs sm:text-sm font-semibold flex items-center gap-2 shadow-[0_6px_20px_rgba(56,67,122,0.45)] border border-indigo-300/20 transition-all cursor-pointer"
             >
-              <X className="w-3.5 h-3.5 text-indigo-200" />
-              <span>{storeNeedsRenewal ? 'Reconnect Store' : 'Manage Store'}</span>
-            </Link>
+              <span
+                className={`w-2 h-2 rounded-full ${storeNeedsRenewal ? 'bg-amber-300' : 'bg-emerald-400'}`}
+              />
+              <span>
+                {storeNeedsRenewal
+                  ? 'Reconnect Store'
+                  : storeBusy === 'disconnecting'
+                    ? 'Disconnecting…'
+                    : 'Disconnect Store'}
+              </span>
+            </button>
           ) : (
-            <Link
-              href="/dashboard"
+            <button
+              type="button"
+              onClick={() => {
+                setStoreMenuOpen((v) => !v);
+                setStoreError(null);
+                setStoreMessage(null);
+              }}
               title="Connect your Shopify store"
               className="px-4 py-2 rounded-full bg-[#38437a] hover:bg-[#445191] text-white text-xs sm:text-sm font-semibold flex items-center gap-2 shadow-[0_6px_20px_rgba(56,67,122,0.45)] border border-indigo-300/20 transition-all cursor-pointer"
             >
               <Sparkles className="w-3.5 h-3.5 text-indigo-200" />
-              <span>Connect Store</span>
-            </Link>
+              <span>{storeBusy === 'connecting' ? 'Connecting…' : 'Connect Store'}</span>
+            </button>
+          )}
+
+          {storeMenuOpen && (
+            <div className="absolute right-0 top-[46px] z-50 w-[268px] rounded-2xl border border-white/12 bg-[#12141f]/97 backdrop-blur-xl p-3 shadow-[0_20px_50px_rgba(0,0,0,0.6)]">
+              {storeConnected || storeNeedsRenewal ? (
+                <>
+                  <p className="text-[11.5px] leading-relaxed text-slate-300">
+                    {storeNeedsRenewal
+                      ? 'The stored credentials no longer work. Reconnect to resume publishing.'
+                      : 'Disconnecting stops publishing to your store. Your drafts and images stay here.'}
+                  </p>
+                  <div className="mt-2.5 flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => { setStoreMenuOpen(false); setShopHandle(defaultShop ?? shopHandle); }}
+                      className="flex-1 rounded-full border border-white/12 bg-white/[0.05] hover:bg-white/[0.1] px-3 py-1.5 text-[11.5px] font-semibold text-slate-200 cursor-pointer"
+                    >
+                      Reconnect
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void disconnectStore()}
+                      disabled={storeBusy === 'disconnecting'}
+                      className="flex-1 rounded-full border border-rose-400/30 bg-rose-500/15 hover:bg-rose-500/25 px-3 py-1.5 text-[11.5px] font-semibold text-rose-200 disabled:opacity-60 cursor-pointer"
+                    >
+                      {storeBusy === 'disconnecting' ? 'Working…' : 'Disconnect'}
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (!oauthReady) {
+                      setStoreError(oauthBlockedReason ?? 'Shopify connection is not configured on this deployment.');
+                      return;
+                    }
+                    connectStore();
+                  }}
+                >
+                  <label htmlFor="agent-shop" className="block text-[10px] font-semibold uppercase tracking-[0.12em] text-slate-500">
+                    Store address
+                  </label>
+                  <input
+                    id="agent-shop"
+                    value={shopHandle}
+                    onChange={(e) => setShopHandle(e.target.value)}
+                    placeholder="your-shop.myshopify.com"
+                    autoComplete="off"
+                    spellCheck={false}
+                    className="mt-1.5 w-full rounded-xl border border-white/12 bg-[#0b0d16] px-3 py-2 text-[12.5px] text-slate-100 placeholder:text-slate-600 focus:border-indigo-400/60 focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={storeBusy === 'connecting'}
+                    className="mt-2 w-full rounded-full bg-indigo-500 hover:bg-indigo-400 disabled:opacity-60 px-3 py-2 text-[12.5px] font-semibold text-white cursor-pointer"
+                  >
+                    {storeBusy === 'connecting' ? 'Waiting for Shopify…' : 'Connect store'}
+                  </button>
+                  <p className="mt-2 text-[10.5px] leading-snug text-slate-500">
+                    Shopify opens in a small window. Approve access and it closes itself.
+                  </p>
+                </form>
+              )}
+
+              {storeError && <p className="mt-2 text-[11px] text-rose-300">{storeError}</p>}
+              {storeMessage && <p className="mt-2 text-[11px] text-emerald-300">{storeMessage}</p>}
+            </div>
           )}
         </div>
       </header>
