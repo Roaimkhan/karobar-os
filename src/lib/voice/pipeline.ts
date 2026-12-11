@@ -102,7 +102,9 @@ export async function* runListingPipeline(params: {
         message:
           preview.imageNote?.trim() ||
           "The studio images could not be generated. Your own photo is still on the product.",
-        data: { status: preview.imageStatus },
+        // The upload is always staged first, so the card can still show it and the
+        // publish step still sends it to Shopify even with no generated shots.
+        data: { status: preview.imageStatus, image_urls: preview.stagedImageUrls },
       };
     }
   } catch (err) {

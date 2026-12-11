@@ -153,8 +153,23 @@ export async function executeCreateShopifyDraftJob(params: {
       : [{ sku: product.sku, price, options: {} }];
 
   // Signed, time-limited URLs so Shopify can fetch the images.
+  // If image generation failed, the merchant's own upload is the only picture we
+  // have — it is still a real photo and belongs on the live listing.
+  let imagePaths: string[] = preview.staged_image_paths ?? [];
+  if (!imagePaths.length) {
+    const { data: media } = await db
+      .from("product_media")
+      .select("storage_path")
+      .eq("product_id", product.id)
+      .eq("org_id", job.org_id)
+      .order("created_at", { ascending: true })
+      .limit(1);
+    const fallback = media?.[0]?.storage_path;
+    if (fallback) imagePaths = [fallback];
+  }
+
   const imageUrls: string[] = [];
-  for (const path of (preview.staged_image_paths ?? []).slice(0, 10)) {
+  for (const path of imagePaths.slice(0, 10)) {
     try {
       imageUrls.push(await signPathForAttachment(path));
     } catch {
