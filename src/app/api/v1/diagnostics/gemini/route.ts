@@ -25,10 +25,15 @@ export const dynamic = "force-dynamic";
 
 const KEY = () => (process.env.GEMINI_API_KEY ?? "").trim();
 
-export async function GET() {
+export async function GET(req: Request) {
   const requestId = crypto.randomUUID();
   try {
     await requireTenant();
+
+    // `?model=` probes a candidate before switching a production model constant.
+    // Guessing a model id wrong means a 404 mid-demo, so make it checkable.
+    const probe = new URL(req.url).searchParams.get("model");
+    const textModel = probe && /^[a-z0-9.\-]+$/i.test(probe) ? probe : GEMINI_TEXT_MODEL;
 
     if (!geminiConfigured()) {
       return NextResponse.json({
@@ -43,7 +48,7 @@ export async function GET() {
 
     const started = Date.now();
     const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_TEXT_MODEL}:generateContent`,
+      `https://generativelanguage.googleapis.com/v1beta/models/${textModel}:generateContent`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json", "x-goog-api-key": KEY() },
@@ -56,7 +61,7 @@ export async function GET() {
         data: {
           configured: true,
           usable: true,
-          text_model: GEMINI_TEXT_MODEL,
+          text_model: textModel,
           image_model: GEMINI_IMAGE_MODEL,
           latency_ms: Date.now() - started,
         },
@@ -65,13 +70,16 @@ export async function GET() {
     }
 
     // Reduce Google's response to the two facts that decide what to do next.
-    let kind: "billing" | "daily_quota" | "minute_quota" | "unauthorized" | "other" = "other";
+    let kind: "billing" | "daily_quota" | "minute_quota" | "unauthorized" | "no_such_model" | "other" =
+      "other";
     let retryAfterSeconds: number | null = null;
 
     if (res.status === 402) {
       kind = "billing";
     } else if (res.status === 401 || res.status === 403) {
       kind = "unauthorized";
+    } else if (res.status === 404) {
+      kind = "no_such_model";
     } else if (res.status === 429) {
       kind = "minute_quota";
       try {
@@ -97,6 +105,7 @@ export async function GET() {
         "This project is still on the FREE tier and its daily allowance is spent. Billing is not linked to the project that owns this key.",
       minute_quota: "Briefly throttled. Retry shortly.",
       unauthorized: "The key was rejected. It may be revoked or from a different project.",
+      no_such_model: "No model with that id is available to this key.",
       other: `Gemini returned HTTP ${res.status}.`,
     };
 
@@ -104,7 +113,7 @@ export async function GET() {
       data: {
         configured: true,
         usable: false,
-        text_model: GEMINI_TEXT_MODEL,
+        text_model: textModel,
         image_model: GEMINI_IMAGE_MODEL,
         http_status: res.status,
         reason_code: kind,
