@@ -116,9 +116,9 @@ export async function loadInstagramAccount(orgId: string): Promise<InstagramAcco
   const tagBytes = Buffer.from((cred.tag_b64 as string | null) ?? "", "base64");
   if (tagBytes.length !== 16) {
     throw new AppError(
-      "instagram_credentials_corrupt",
+      "instagram_needs_reconnect",
       409,
-      "The saved Instagram login is not readable. Reconnect the account — the login has to be stored again.",
+      "The saved Instagram login is unreadable, so it has to be stored again. Reconnect the account — it takes one click.",
     );
   }
 
