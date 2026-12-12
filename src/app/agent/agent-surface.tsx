@@ -1061,12 +1061,32 @@ export default function AgentSurface({
         const signed = await signRes.json();
         if (!signRes.ok) throw new Error(signed?.error?.message ?? 'Could not prepare the upload.');
 
-        const put = await fetch(signed.data.signed_url, {
-          method: 'PUT',
-          headers: { 'Content-Type': file.type || 'image/jpeg' },
-          body: file,
-        });
-        if (!put.ok) throw new Error('The photo could not be uploaded.');
+        // Direct to S3 first: the bytes never touch the function, and it is the
+        // fast path. But that request is governed by the bucket's CORS policy, and
+        // a missing CORS block fails with an opaque network error, so a failure
+        // here falls back to a server-side write instead of losing the photo.
+        let uploaded = false;
+        try {
+          const put = await fetch(signed.data.signed_url, {
+            method: 'PUT',
+            headers: { 'Content-Type': file.type || 'image/jpeg' },
+            body: file,
+          });
+          uploaded = put.ok;
+        } catch {
+          uploaded = false;
+        }
+
+        if (!uploaded) {
+          const form = new FormData();
+          form.set('file', file);
+          form.set('path', signed.data.path);
+          const relay = await fetch('/api/v1/uploads/put', { method: 'POST', body: form });
+          if (!relay.ok) {
+            const json = await relay.json().catch(() => ({}));
+            throw new Error(json?.error?.message ?? 'The photo could not be uploaded.');
+          }
+        }
 
         photoPathRef.current = signed.data.path;
         setPhotoPath(signed.data.path);
