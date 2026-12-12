@@ -536,6 +536,65 @@ export async function resolveInstagramAccount(token: string, scopes: string[]): 
  * prove an account was shared — an empty list is a real outcome and must be
  * reported as one, never as a connected account with no id.
  */
+/**
+ * Reads back what the token ACTUALLY carries, for when account discovery comes
+ * back empty.
+ *
+ * `debug_token` needs an app access token (`app_id|app_secret`) and returns the
+ * scopes the grant really has, which is the only way to tell the difference
+ * between "the merchant did not tick the Instagram account" and "the token is
+ * missing a permission the configuration promised us". Returns a short string
+ * that is safe to show in an error and to log — never the token.
+ */
+async function describeUnifiedGrant(token: string): Promise<string> {
+  const appId = metaAppId();
+  const secret = metaAppSecret();
+  if (!appId || !secret) return "no app credentials to inspect the grant with";
+
+  try {
+    const url = new URL(`https://graph.facebook.com/${META_GRAPH_VERSION}/debug_token`);
+    url.searchParams.set("input_token", token);
+    url.searchParams.set("access_token", `${appId}|${secret}`);
+    const res = await fetch(url.toString(), { cache: "no-store", signal: AbortSignal.timeout(15_000) });
+    const json = (await res.json().catch(() => null)) as
+      | {
+          data?: {
+            scopes?: string[];
+            is_valid?: boolean;
+            expires_at?: number;
+            type?: string;
+            granular_scopes?: Array<{ scope?: string; target_ids?: string[] }>;
+          };
+        }
+      | null;
+
+    const scopes = json?.data?.scopes ?? [];
+    const igScopes = (json?.data?.granular_scopes ?? [])
+      .filter((g) => (g.scope ?? "").startsWith("instagram_"))
+      .map((g) => `${g.scope}(${g.target_ids?.length ?? 0} asset${(g.target_ids?.length ?? 0) === 1 ? "" : "s"})`);
+
+    const parts = [
+      `valid=${json?.data?.is_valid ? "yes" : "no"}`,
+      `type=${json?.data?.type ?? "unknown"}`,
+      `scopes=[${scopes.join(", ")}]`,
+    ];
+    if (igScopes.length) parts.push(`instagram assets: ${igScopes.join(", ")}`);
+
+    // The decisive signal: a granted publish scope with zero assets means the
+    // Instagram account was never shared, which is a merchant action, not a code
+    // bug and not necessarily a missing permission.
+    const publish = (json?.data?.granular_scopes ?? []).find(
+      (g) => g.scope === "instagram_content_publish",
+    );
+    if (publish && (publish.target_ids?.length ?? 0) === 0) {
+      parts.push("publish granted but NO Instagram account shared");
+    }
+    return parts.join("; ");
+  } catch {
+    return "grant inspection unavailable";
+  }
+}
+
 async function resolveViaAssignedAccounts(
   token: string,
   scopes: string[],
@@ -579,10 +638,16 @@ async function resolveViaAssignedAccounts(
   }
 
   if (!accounts.length) {
+    // Report the grant, not a guess. This is the difference between
+    // "you did not tick the account" and "the token is missing a permission",
+    // and it is decided by the token itself rather than by my hunch.
+    const grant = await describeUnifiedGrant(token);
     throw new AppError(
       "no_instagram_account",
       409,
-      "Sign-in worked, but no Instagram account was shared with the app. Run the connection again and tick your Instagram account on the assets screen.",
+      `Sign-in worked, but no Instagram account came back. Grant detail: ${grant}. ` +
+        "If the grant shows no Instagram assets, run the connection again and tick your Instagram account on the assets step. " +
+        "If it shows assets but this list is still empty, add business_management to the same Facebook Login for Business configuration and reconnect.",
     );
   }
 
