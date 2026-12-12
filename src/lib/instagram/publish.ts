@@ -29,6 +29,9 @@ import { META_GRAPH_VERSION, instagramLoginMode } from "@/lib/instagram/oauth";
  * there.
  */
 function graphBase(): string {
+  // Unified Login and Facebook Login both live on graph.facebook.com; only
+  // Instagram Login uses graph.instagram.com. Publishing endpoints are identical
+  // in all three, only the host changes.
   return instagramLoginMode() === "instagram"
     ? `https://graph.instagram.com/${META_GRAPH_VERSION}`
     : `https://graph.facebook.com/${META_GRAPH_VERSION}`;

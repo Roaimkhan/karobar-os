@@ -12,7 +12,42 @@ export const metadata = {
   description: "How to delete your Karobarflow data and revoke connected accounts.",
 };
 
-export default function DataDeletionPage() {
+export const dynamic = "force-dynamic";
+
+/**
+ * Meta's deletion callback answers with a URL containing `?code=…`; this page is
+ * what that URL has to show. Reading the row is optional — the page is written to
+ * be honest whether or not a code was supplied.
+ */
+async function lookupRequest(code: string): Promise<{ status: string; created_at: string } | null> {
+  try {
+    const { adminClient } = await import("@/lib/supabase/admin");
+    const { data } = await adminClient()
+      .from("deletion_requests" as never)
+      .select("status, created_at")
+      .eq("code", code)
+      .maybeSingle();
+    return (data as { status: string; created_at: string } | null) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+const STATUS_COPY: Record<string, string> = {
+  received: "Received. We are matching this request to your workspace.",
+  token_revoked:
+    "Your Instagram connection has been revoked, so nothing can be published. Remaining content is being removed.",
+  completed: "Completed. Your data has been deleted.",
+};
+
+export default async function DataDeletionPage({
+  searchParams,
+}: {
+  searchParams?: Promise<{ code?: string }>;
+}) {
+  const code = (await searchParams)?.code ?? null;
+  const request = code ? await lookupRequest(code) : null;
+
   return (
     <main className="min-h-screen bg-[#0b0d16] text-slate-200 px-5 py-14">
       <div className="mx-auto max-w-2xl">
@@ -24,6 +59,25 @@ export default function DataDeletionPage() {
         <p className="mt-2 text-[13.5px] leading-relaxed text-slate-400">
           Two ways to remove your data. The first takes effect immediately.
         </p>
+
+        {code && (
+          <div className="mt-6 rounded-2xl border border-white/12 bg-white/[0.04] p-4">
+            <p className="text-[10px] font-semibold tracking-[0.12em] uppercase text-slate-400">
+              Deletion request status
+            </p>
+            <p className="mt-2 font-mono text-[13px] text-white">{code}</p>
+            <p className="mt-1.5 text-[13px] leading-relaxed text-slate-300">
+              {request
+                ? (STATUS_COPY[request.status] ?? `Status: ${request.status}.`)
+                : "No automated record matches this code yet. Email us with the code and we will trace it."}
+            </p>
+            {request && (
+              <p className="mt-1 text-[11px] text-slate-500">
+                Received {new Date(request.created_at).toUTCString()}
+              </p>
+            )}
+          </div>
+        )}
 
         <div className="mt-8 space-y-7 text-[13.5px] leading-relaxed text-slate-300">
           <section>

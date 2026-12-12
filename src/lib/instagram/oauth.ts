@@ -41,19 +41,51 @@ export const META_GRAPH_VERSION =
  * fails before the consent screen with "Invalid Scopes", which looks like a
  * credential problem and is not.
  */
-export type InstagramLoginMode = "instagram" | "facebook";
+export type InstagramLoginMode = "instagram" | "facebook" | "unified";
+
+/**
+ * Which setup this Meta app is on.
+ *
+ * Meta closed "API setup with Instagram login" to apps created after roughly
+ * October 2026 and forces the new "API setup with Unified login" instead. That
+ * setup is a different flow altogether:
+ *
+ *   login    facebook.com/dialog/oauth with a config_id, and NO scope parameter
+ *            (the permissions live in the Facebook Login for Business
+ *            configuration)
+ *   token    a Business Integration System User token, usually non-expiring
+ *   host     graph.facebook.com (not graph.instagram.com)
+ *   account  discovered from /me/assigned_instagram_accounts, since /me is the
+ *            system user, not the Instagram account
+ *
+ * Detection: the presence of a configuration id means Unified Login. That is the
+ * only reliable signal available at runtime, and it is what the dashboard shows
+ * on the "API setup with Unified login" page.
+ */
+export function instagramConfigId(): string | null {
+  return envFirst("INSTA_CONFIG_ID", "INSTAGRAM_CONFIG_ID", "INSTA_LOGIN_CONFIG_ID");
+}
 
 export function instagramLoginMode(): InstagramLoginMode {
   const explicit = envFirst("INSTA_LOGIN_MODE", "INSTAGRAM_LOGIN_MODE");
-  if (explicit === "facebook" || explicit === "instagram") return explicit;
-  // Default to Instagram Login: it is what a fresh Meta app with the Instagram
-  // product produces, it needs no Facebook Page, and the app id/secret pair the
-  // dashboard shows under "API setup with Instagram login" is what it uses.
+  if (explicit === "unified" || explicit === "facebook" || explicit === "instagram") return explicit;
+  // A configuration id only exists on Unified Login, so it wins over the default.
+  if (instagramConfigId()) return "unified";
+  // Otherwise Instagram Login: the pair the dashboard shows under "API setup with
+  // Instagram login". Apps that predate the change still get it.
   return "instagram";
 }
 
-/** Scopes for the ACTIVE login family. Read at call time, never frozen. */
+/**
+ * Scopes for the ACTIVE login family. Read at call time, never frozen.
+ *
+ * Unified Login takes NO scope parameter at all — sending one is what produced
+ * "Invalid Scopes" in the first place. Its permissions are declared in the
+ * Facebook Login for Business configuration, so this returns an empty list there
+ * and is only used for reporting.
+ */
 export function instagramScopes(mode: InstagramLoginMode = instagramLoginMode()): string[] {
+  if (mode === "unified") return [];
   return mode === "instagram"
     ? ["instagram_business_basic", "instagram_business_content_publish"]
     : [
@@ -105,11 +137,20 @@ export function metaOAuthConfigured(): boolean {
  */
 export async function probeInstagramAppId(): Promise<{
   ok: boolean;
-  kind: 'instagram' | 'facebook' | 'unknown';
+  kind: 'instagram' | 'facebook' | 'unified' | 'unknown';
   detail: string;
 }> {
   const id = metaAppId();
   if (!id) return { ok: false, kind: 'unknown', detail: 'INSTA_APP_ID is empty' };
+
+  // Unified Login uses the ordinary Meta app id on facebook.com, so the
+  // instagram.com probe would be meaningless (and misleading) there.
+  if (instagramLoginMode() === 'unified') {
+    const configId = instagramConfigId();
+    return configId
+      ? { ok: true, kind: 'unified', detail: `Unified Login with config_id ${configId}` }
+      : { ok: false, kind: 'unified', detail: 'Unified Login selected but INSTA_CONFIG_ID is empty' };
+  }
 
   try {
     const url = new URL('https://www.instagram.com/oauth/authorize');
@@ -176,6 +217,21 @@ export function metaRedirectUri(): string {
  */
 export function authorizeUrl(state: string): string {
   const mode = instagramLoginMode();
+
+  if (mode === "unified") {
+    // The generated login URL from the dashboard, reproduced: no scope, the
+    // configuration carries the permissions and the assets to share.
+    const params = new URLSearchParams({
+      client_id: metaAppId() ?? "",
+      config_id: instagramConfigId() ?? "",
+      redirect_uri: metaRedirectUri(),
+      response_type: "code",
+      state,
+      // Meta's own generated URL includes this for the Unified configuration.
+      override_default_response_type: "true",
+    });
+    return `https://www.facebook.com/${META_GRAPH_VERSION}/dialog/oauth?${params.toString()}`;
+  }
 
   if (mode === "instagram") {
     const params = new URLSearchParams({
@@ -269,6 +325,36 @@ export async function exchangeCode(
 ): Promise<{ token: string; metaUserId: string | null }> {
   const mode = instagramLoginMode();
 
+  if (mode === "unified") {
+    // One server-side GET on graph.facebook.com, with redirect_uri required.
+    // It answers with a Business Integration System User token; `expires_in` is
+    // frequently absent because the configuration says "never expires".
+    const url = new URL(`https://graph.facebook.com/${META_GRAPH_VERSION}/oauth/access_token`);
+    url.searchParams.set("client_id", metaAppId() ?? "");
+    url.searchParams.set("client_secret", metaAppSecret() ?? "");
+    url.searchParams.set("redirect_uri", metaRedirectUri());
+    url.searchParams.set("code", code);
+
+    let res: Response;
+    try {
+      res = await fetch(url.toString(), { cache: "no-store", signal: AbortSignal.timeout(20_000) });
+    } catch {
+      throw new AppError("token_exchange_failed", 502, "Could not reach Meta to finish connecting.");
+    }
+    const json = (await res.json().catch(() => null)) as
+      | { access_token?: string; expires_in?: number; error?: { message?: string; code?: number } }
+      | null;
+
+    if (!res.ok || !json?.access_token) {
+      throw new AppError(
+        "token_exchange_failed",
+        502,
+        `Meta rejected the sign-in: ${(json?.error?.message ?? `HTTP ${res.status}`).slice(0, 200)}`,
+      );
+    }
+    return { token: json.access_token, metaUserId: null };
+  }
+
   if (mode === "instagram") {
     // Instagram Login exchanges on api.instagram.com as form data, not as a
     // graph.facebook.com query. Using the wrong one returns a bare 400 that looks
@@ -329,6 +415,13 @@ export async function exchangeCode(
 /** short-lived -> long-lived (~60 days). Falls back to the short token on failure. */
 export async function longLivedToken(shortToken: string): Promise<{ token: string; expiresAt: string | null }> {
   const mode = instagramLoginMode();
+
+  if (mode === "unified") {
+    // Nothing to exchange: the system-user token is already long-lived, and its
+    // lifetime is a property of the configuration, not of this token. There is
+    // no refresh endpoint for it either, so an expiry means "reconnect".
+    return { token: shortToken, expiresAt: null };
+  }
 
   if (mode === "instagram") {
     // graph.instagram.com/access_token?grant_type=ig_exchange_token
@@ -394,6 +487,10 @@ export async function exchangeCodeForLongLivedToken(code: string): Promise<{
 }
 
 export async function resolveInstagramAccount(token: string, scopes: string[]): Promise<ConnectedInstagramAccount> {
+  if (instagramLoginMode() === "unified") {
+    return resolveViaAssignedAccounts(token, scopes);
+  }
+
   if (instagramLoginMode() === "instagram") {
     // Instagram Login: the token IS the Instagram account's. No pages, no
     // instagram_business_account lookup — /me on graph.instagram.com already
@@ -428,6 +525,97 @@ export async function resolveInstagramAccount(token: string, scopes: string[]): 
   }
 
   return resolveViaFacebookPages(token, scopes);
+}
+
+/**
+ * Unified Login: find the Instagram accounts shared from the customer's business
+ * portfolio.
+ *
+ * `/me` is the system user here, not the Instagram account, so the id that
+ * publishing needs has to be discovered. A successful code exchange does NOT
+ * prove an account was shared — an empty list is a real outcome and must be
+ * reported as one, never as a connected account with no id.
+ */
+async function resolveViaAssignedAccounts(
+  token: string,
+  scopes: string[],
+): Promise<ConnectedInstagramAccount> {
+  const base = `https://graph.facebook.com/${META_GRAPH_VERSION}`;
+
+  type AssignedPage = {
+    data?: Array<{ id?: string; username?: string }>;
+    paging?: { next?: string };
+    error?: { message?: string };
+  };
+
+  const accounts: Array<{ id: string; username?: string }> = [];
+  let next: string | null =
+    `${base}/me/assigned_instagram_accounts?fields=id,username&limit=50&access_token=${encodeURIComponent(token)}`;
+
+  // Paginate, but only ever follow a link back to graph.facebook.com.
+  for (let page = 0; page < 10 && next; page++) {
+    let res: Response;
+    try {
+      res = await fetch(next, { cache: "no-store", signal: AbortSignal.timeout(20_000) });
+    } catch {
+      throw new AppError("instagram_unreachable", 502, "Could not reach Meta to read the shared accounts.");
+    }
+    const json = (await res.json().catch(() => null)) as AssignedPage | null;
+
+    if (!res.ok || json?.error) {
+      throw new AppError(
+        "instagram_account_unresolved",
+        409,
+        `Meta would not list the shared Instagram accounts: ${(json?.error?.message ?? `HTTP ${res.status}`).slice(0, 180)}. Reconnect and make sure the Instagram account is shared with the app.`,
+      );
+    }
+
+    for (const a of json?.data ?? []) {
+      if (a?.id) accounts.push({ id: String(a.id), username: a.username });
+    }
+
+    const candidate = json?.paging?.next ?? null;
+    next = candidate && candidate.startsWith("https://graph.facebook.com/") ? candidate : null;
+  }
+
+  if (!accounts.length) {
+    throw new AppError(
+      "no_instagram_account",
+      409,
+      "Sign-in worked, but no Instagram account was shared with the app. Run the connection again and tick your Instagram account on the assets screen.",
+    );
+  }
+
+  // One account is the common case. With several, the first shared is used and
+  // the name is stored so the UI can show which one is connected.
+  const chosen = accounts[0];
+
+  let username = chosen.username ?? null;
+  let accountType: string | null = null;
+  try {
+    const meRes = await fetch(
+      `${base}/${chosen.id}?fields=username,account_type&access_token=${encodeURIComponent(token)}`,
+      { cache: "no-store", signal: AbortSignal.timeout(15_000) },
+    );
+    const me = (await meRes.json().catch(() => null)) as
+      | { username?: string; account_type?: string }
+      | null;
+    username = me?.username ?? username;
+    accountType = me?.account_type ?? null;
+  } catch {
+    /* the id is what publishing needs */
+  }
+
+  return {
+    igUserId: chosen.id,
+    username,
+    accountType,
+    pageId: null,
+    pageName: null,
+    token,
+    expiresAt: null,
+    scopes,
+  };
 }
 
 /** The Facebook Login route: reach the account through the linked Page. */

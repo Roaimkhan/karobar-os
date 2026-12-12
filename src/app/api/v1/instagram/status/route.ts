@@ -3,6 +3,7 @@ import { NextResponse } from "next/server";
 import { requireTenant } from "@/lib/tenancy";
 import { toPublicError } from "@/lib/errors";
 import {
+  instagramConfigId,
   instagramLoginMode,
   instagramScopes,
   instagramStatus,
@@ -38,6 +39,7 @@ export async function GET() {
           // instead of only in a Meta error page.
           login_mode: instagramLoginMode(),
           scopes: instagramScopes(),
+          config_id: instagramConfigId(),
           redirect_uri: metaRedirectUri(),
           // Proves which kind of app id is stored. "Invalid platform app" at the
           // authorize URL means a Facebook app id was pasted into INSTA_APP_ID.

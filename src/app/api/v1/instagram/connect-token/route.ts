@@ -6,6 +6,7 @@ import { toPublicError, AppError } from "@/lib/errors";
 import {
   instagramLoginMode,
   instagramScopes,
+  resolveInstagramAccount,
   saveInstagramAccount,
   type ConnectedInstagramAccount,
 } from "@/lib/instagram/oauth";
@@ -53,6 +54,31 @@ export async function POST(req: Request) {
 
     const mode = instagramLoginMode();
     const token = parsed.data.access_token;
+
+    // Unified Login tokens are system-user tokens: /me is the system user and
+    // the Instagram id comes from the assigned-accounts list. Reuse the real
+    // resolver so the manual path and the OAuth path cannot disagree.
+    if (mode === "unified") {
+      const account = await resolveInstagramAccount(token, instagramScopes(mode));
+      const saved = await saveInstagramAccount({
+        orgId: tenant.orgId,
+        userId: tenant.userId,
+        account,
+        tokenExpiresAt: null,
+      });
+      return NextResponse.json(
+        {
+          data: {
+            connected: true,
+            username: saved.username,
+            ig_user_id: saved.igUserId,
+            login_mode: mode,
+          },
+          request_id: requestId,
+        },
+        { headers: { "cache-control": "no-store" } },
+      );
+    }
 
     // Verify before storing: a token that cannot read /me is useless, and
     // discovering that at publish time would waste the merchant's run.
