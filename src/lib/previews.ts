@@ -3,6 +3,7 @@ import "server-only";
 import { adminClient } from "@/lib/supabase/admin";
 import { stableHash } from "@/lib/crypto";
 import { AppError } from "@/lib/errors";
+import { getObject, putObject, signedGetUrl } from "@/lib/storage/s3";
 import {
   buildMerchantFactsBlock,
   buildLocalListing,
@@ -40,7 +41,7 @@ import type { ProductRow } from "@/lib/database.types";
  * and is no longer called on the preview path.
  */
 
-export const STUDIO_BUCKET = "product-media";
+export const STUDIO_BUCKET = "product-media"; // legacy name; objects now live in S3
 
 export type PreviewResult = {
   previewId: string;
@@ -72,16 +73,15 @@ function factsFromProduct(product: ProductRow): MerchantFacts {
 
 /** Reads the merchant's source photo out of Storage for multimodal prompting. */
 async function loadSourceImage(storagePath: string): Promise<{ base64: string; mimeType: string }> {
-  const db = adminClient();
-  const { data, error } = await db.storage.from(STUDIO_BUCKET).download(storagePath);
-  if (error || !data) {
+  const staged = await getObject(storagePath).catch(() => null);
+  if (!staged) {
     throw new AppError("source_image_missing", 409, "The uploaded product photo could not be read.");
   }
-  const buf = Buffer.from(await data.arrayBuffer());
+  const buf = staged.body;
   if (buf.byteLength > 12 * 1024 * 1024) {
     throw new AppError("source_image_too_large", 413, "That photo is too large. Please use one under 12 MB.");
   }
-  return { base64: buf.toString("base64"), mimeType: data.type || "image/jpeg" };
+  return { base64: buf.toString("base64"), mimeType: staged.contentType || "image/jpeg" };
 }
 
 /**
@@ -411,11 +411,7 @@ export async function generatePreviewForProduct(params: {
           const path = `${params.orgId}/${row.id}/generated/${shot.kind}-${crypto.randomUUID().slice(0, 8)}.${ext}`;
           const buffer = Buffer.from(img.base64, "base64");
 
-          const { error: upErr } = await db.storage.from(STUDIO_BUCKET).upload(path, buffer, {
-            contentType: img.mimeType,
-            upsert: false,
-          });
-          if (upErr) throw new Error(`upload_failed:${upErr.message}`);
+          await putObject({ path, body: buffer, contentType: img.mimeType });
 
           return path;
         }),
@@ -582,22 +578,20 @@ export async function generatePreviewForProduct(params: {
 // ---------------------------------------------------------------------------
 
 export async function signPaths(paths: string[], expiresIn = 3600): Promise<string[]> {
-  if (!paths.length) return [];
-  const db = adminClient();
-  const { data } = await db.storage.from(STUDIO_BUCKET).createSignedUrls(paths, expiresIn);
-  return (data ?? [])
-    .sort((a, b) => paths.indexOf(a.path ?? "") - paths.indexOf(b.path ?? ""))
-    .map((d) => d.signedUrl)
-    .filter((u): u is string => Boolean(u));
+  const out: string[] = [];
+  for (const path of paths) {
+    try {
+      out.push(await signedGetUrl(path, expiresIn));
+    } catch {
+      // One unreachable object must not blank the whole gallery.
+    }
+  }
+  return out;
 }
 
 export async function signPathForAttachment(path: string): Promise<string> {
-  const db = adminClient();
-  const { data, error } = await db.storage.from(STUDIO_BUCKET).createSignedUrl(path, 60 * 60 * 24);
-  if (error || !data?.signedUrl) {
-    throw new AppError("sign_failed", 500, "Could not prepare an image for Shopify.");
-  }
-  return data.signedUrl;
+  // Longer window: Shopify fetches the URL asynchronously when ingesting media.
+  return signedGetUrl(path, 60 * 60 * 24);
 }
 
 /**

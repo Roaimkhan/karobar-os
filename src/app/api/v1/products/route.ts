@@ -4,6 +4,7 @@ import { z } from "zod";
 import { requireTenant, requireStore, assertCanMutate } from "@/lib/tenancy";
 import { toPublicError, AppError } from "@/lib/errors";
 import { adminClient } from "@/lib/supabase/admin";
+import { objectExists } from "@/lib/storage/s3";
 import { withIdempotency } from "@/lib/idempotency";
 import { canonicalize } from "@/lib/crypto";
 
@@ -109,11 +110,8 @@ export async function POST(req: Request) {
         }
 
         // Confirm the uploaded object actually exists before promising a preview.
-        const { data: obj } = await db.storage.from("product-media").list(
-          input.source_image_path.split("/").slice(0, -1).join("/"),
-          { search: input.source_image_path.split("/").pop() ?? "" },
-        );
-        if (!obj?.length) {
+        const exists = await objectExists(input.source_image_path);
+        if (!exists) {
           throw new AppError("source_image_missing", 422, "The uploaded photo was not found in storage.");
         }
 

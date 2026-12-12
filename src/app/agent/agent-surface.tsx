@@ -1034,7 +1034,7 @@ export default function AgentSurface({
 
         const put = await fetch(signed.data.signed_url, {
           method: 'PUT',
-          headers: { 'Content-Type': file.type || 'image/jpeg', 'x-upsert': 'false' },
+          headers: { 'Content-Type': file.type || 'image/jpeg' },
           body: file,
         });
         if (!put.ok) throw new Error('The photo could not be uploaded.');

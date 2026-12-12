@@ -3,14 +3,14 @@ import { z } from "zod";
 
 import { requireTenant, assertCanMutate } from "@/lib/tenancy";
 import { toPublicError, AppError } from "@/lib/errors";
-import { adminClient } from "@/lib/supabase/admin";
+import { signedPutUrl, storageConfigured } from "@/lib/storage/s3";
 
 /**
  * POST /api/v1/uploads/sign
  *
- * Issues a short-lived signed upload URL scoped to the caller's org. The browser
- * uploads the photo directly to Storage — the file never passes through the app
- * server, and the path is namespaced by org so RLS/scoping stay meaningful.
+ * Issues a short-lived presigned PUT to S3, scoped to the caller's org. The
+ * browser uploads straight to the bucket — the file never passes through the app
+ * server — and the key is namespaced by org so ownership checks stay meaningful.
  */
 export const dynamic = "force-dynamic";
 
@@ -42,17 +42,18 @@ export async function POST(req: Request) {
       : `${tenant.orgId}/intake/${crypto.randomUUID()}`;
     const path = `${folder}/${crypto.randomUUID().slice(0, 8)}.${ext}`;
 
-    const { data, error } = await adminClient()
-      .storage.from("product-media")
-      .createSignedUploadUrl(path, { upsert: false });
+    if (!storageConfigured()) {
+      throw new AppError("storage_not_configured", 503, "Object storage is not configured on this deployment.");
+    }
 
-    if (error || !data) throw new AppError("sign_failed", 500, "Could not prepare the upload.");
+    const signedUrl = await signedPutUrl({ path, contentType: parsed.data.content_type });
 
     return NextResponse.json({
       data: {
         path,
-        token: data.token,
-        signed_url: data.signedUrl,
+        token: null, // presigned PUT carries its own authorisation
+        signed_url: signedUrl,
+        headers: { "Content-Type": parsed.data.content_type },
         max_bytes: 15 * 1024 * 1024,
       },
       request_id: requestId,

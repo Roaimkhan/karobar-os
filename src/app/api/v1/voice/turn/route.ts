@@ -3,7 +3,7 @@ import { z } from "zod";
 
 import { requireTenant, assertCanMutate } from "@/lib/tenancy";
 import { toPublicError, AppError } from "@/lib/errors";
-import { adminClient } from "@/lib/supabase/admin";
+import { getObject } from "@/lib/storage/s3";
 import { geminiConfigured, generateJsonConversation } from "@/lib/gemini";
 import { GEMINI_VOICE_MODEL, GeminiError } from "@/lib/gemini";
 import {
@@ -127,15 +127,13 @@ export async function POST(req: Request) {
       if (!input.image_path.startsWith(`${tenant.orgId}/`)) {
         throw new AppError("invalid_image_path", 422, "That photo does not belong to this workspace.");
       }
-      const db = adminClient();
-      const { data: blob, error } = await db.storage.from("product-media").download(input.image_path);
-      if (error || !blob) {
+      const stored = await getObject(input.image_path).catch(() => null);
+      if (!stored) {
         throw new AppError("image_missing", 422, "That photo could not be loaded. Re-upload it and try again.");
       }
-      const buf = Buffer.from(await blob.arrayBuffer());
       image = {
-        mimeType: blob.type || "image/jpeg",
-        base64: buf.toString("base64"),
+        mimeType: stored.contentType || "image/jpeg",
+        base64: stored.body.toString("base64"),
       };
     } else if (input.image_inline_base64) {
       image = {
