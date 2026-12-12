@@ -182,9 +182,14 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
           metadata: { permalink: result.permalink },
         });
 
-        return {
-          status: 200,
-          body: {
+        // `body` IS the response payload, matching every other route that uses
+        // withIdempotency (whose `value` is the body verbatim). The extra `value`
+        // is kept because it is what the replay path hands back, and this shape
+        // used to be read as `{ body: ... }` — which meant the post published
+        // successfully and then the handler crashed on `undefined.body`, telling
+        // the merchant it had failed. A successful post must never read as a
+        // failure: the post is public and the merchant will try again.
+        const payload = {
           data: {
             posted: true,
             media_id: result.mediaId,
@@ -193,8 +198,8 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
             username: account.username,
             note: result.note,
           },
-          },
         };
+        return { status: 200, body: payload, value: payload };
       },
     });
 
@@ -202,9 +207,10 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       // Same key, same answer: a double-click cannot double-post.
       return NextResponse.json(outcome.body, { status: outcome.status });
     }
-    const body = (outcome.result as { body?: Record<string, unknown> }).body ?? {};
+    // `result` is the body itself, exactly as the replay branch above treats it.
+    const payload = (outcome.result ?? {}) as Record<string, unknown>;
     return NextResponse.json(
-      { ...body, request_id: requestId },
+      { ...payload, request_id: requestId },
       { headers: { "cache-control": "no-store" } },
     );
   } catch (err) {

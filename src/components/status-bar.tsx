@@ -100,7 +100,10 @@ function TopChrome({ state }: { state: State }) {
           }
         />
       </div>
-      <div className="flex justify-center pt-2">
+            {/* pt-12 clears the header row (brand pill, Dashboard, store buttons):
+          the pill used to be drawn straight on top of the Dashboard button, so
+          two controls occupied the same pixels. */}
+      <div className="flex justify-center pt-12">
         <span className="pointer-events-auto inline-flex items-center gap-2 rounded-full border border-white/12 bg-[#12141f]/95 px-3 py-1 text-[11.5px] font-medium text-slate-200 shadow-[0_10px_30px_rgba(0,0,0,0.5)] backdrop-blur-md">
           {state.tone === 'busy' ? (
             <span className="w-2.5 h-2.5 rounded-full border-2 border-indigo-300 border-t-transparent animate-spin" />

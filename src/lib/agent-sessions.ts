@@ -173,6 +173,22 @@ export function useAgentSessions() {
     return fresh;
   }, []);
 
+  /**
+   * Detach from any stored conversation.
+   *
+   * The main page is a clean surface: it must not adopt whatever chat was last
+   * open, or the merchant's last session becomes the target of the state mirror
+   * and gets overwritten with an empty chat.
+   */
+  const clearActive = useCallback(() => {
+    setActiveId(null);
+    try {
+      window.localStorage.removeItem(ACTIVE_KEY);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
   const selectSession = useCallback((id: string) => {
     setActiveId(id);
     try {
@@ -254,6 +270,7 @@ export function useAgentSessions() {
     patchActive,
     createSession,
     selectSession,
+    clearActive,
     deleteSession,
     adoptProduct,
     persist,

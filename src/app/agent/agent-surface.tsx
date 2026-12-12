@@ -373,10 +373,16 @@ export default function AgentSurface({
     patchActive,
     createSession,
     selectSession,
+    clearActive,
     deleteSession,
     adoptProduct,
   } = useAgentSessions();
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  /**
+   * Closed on entry, deliberately. The surface should open on the merchant's
+   * work, not on a history panel; opening the app used to leave the chat list
+   * spread over the screen. The rail button (and "/") opens it.
+   */
+  const [sidebarOpen, setSidebarOpen] = useState(false);
 
   const [storeMenuOpen, setStoreMenuOpen] = useState(false);
   /** Set when a publish came back "reconnect": show the address form, not Disconnect. */
@@ -483,15 +489,33 @@ export default function AgentSurface({
     }
   };
 
+  /**
+   * The conversation the URL asks for, read once before any effect runs.
+   *
+   * `/agent/<id>` means "reopen this chat". Bare `/agent` means "start clean":
+   * the app used to restore the newest session and the newest product on every
+   * visit, so opening the home page dropped the merchant into the middle of
+   * their previous run with the history panel open.
+   */
+  const [requestedSessionId] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const m = window.location.pathname.match(/^\/agent\/([^/?#]+)\/?$/);
+    return m ? decodeURIComponent(m[1]) : null;
+  });
+
   // --- Resume the last run -------------------------------------------------
   // Generation costs real image credits, so leaving the page must never lose the
-  // listing or the studio shots. On mount we re-read the newest product, re-sign
-  // its images and put the card back exactly as it was.
+  // listing or the studio shots. This runs ONLY for a conversation named in the
+  // URL — never on the main page.
   const [resuming, setResuming] = useState(true);
   useEffect(() => {
     let cancelled = false;
     (async () => {
       try {
+        // Only restore when the URL names a conversation. The main page is a
+        // clean new chat: landing on it must never silently reopen the last run,
+        // which made every reload look like it was resuming someone else's work.
+        if (!requestedSessionId) return;
         const res = await fetch('/api/v1/products?resume=1', { cache: 'no-store' });
         if (!res.ok) return;
         const json = await res.json();
@@ -729,7 +753,14 @@ export default function AgentSurface({
    * Written synchronously to localStorage, so nothing is lost if the tab reloads
    * mid-run or the merchant leaves for an OAuth approval.
    */
+  /**
+   * True once this surface is actually attached to a conversation it owns — a
+   * chat the merchant opened, or one they just started. On the bare main page it
+   * stays false, so nothing overwrites a stored session with an empty chat.
+   */
+  const [mirrorEnabled, setMirrorEnabled] = useState(false);
   useEffect(() => {
+    if (!mirrorEnabled) return;
     if (!activeId) return;
     patchActive(() => ({
       messages: chat,
@@ -768,11 +799,48 @@ export default function AgentSurface({
     uploadState,
     missingFields,
     ready,
+    mirrorEnabled,
   ]);
+
+  /**
+   * Restore on arrival when the URL names a conversation.
+   *
+   * Runs once: after this the URL is kept in sync by openSession instead, so a
+   * restore never fights the merchant's navigation.
+   */
+  // Bare /agent: detach from the remembered conversation before anything can
+  // mirror into it.
+  const detachedRef = useRef(false);
+  useEffect(() => {
+    if (detachedRef.current) return;
+    if (requestedSessionId) return;
+    if (!sessions.length && !activeId) return;
+    detachedRef.current = true;
+    clearActive();
+  }, [requestedSessionId, sessions.length, activeId, clearActive]);
+
+  const restoredFromUrlRef = useRef(false);
+  // openSession is defined below this effect; a ref keeps the effect stable while
+  // still calling the latest closure.
+  const openSessionRef = useRef<(id: string) => void>(() => {});
+  useEffect(() => {
+    if (restoredFromUrlRef.current) return;
+    if (!requestedSessionId) return;
+    if (!sessions.some((s) => s.id === requestedSessionId)) return;
+    restoredFromUrlRef.current = true;
+    openSessionRef.current(requestedSessionId);
+  }, [requestedSessionId, sessions]);
 
   /** Clicking a chat restores the whole thing: turns, photo, slots, images, pick. */
   const openSession = (id: string) => {
+    setMirrorEnabled(true);
     selectSession(id);
+    // The URL follows the open conversation, so a reload reopens THIS chat and
+    // the browser's back button works between chats.
+    if (typeof window !== 'undefined') {
+      const next = `/agent/${encodeURIComponent(id)}`;
+      if (window.location.pathname !== next) window.history.pushState({}, '', next);
+    }
     const target = sessions.find((s) => s.id === id);
     if (!target) return;
     setChat(target.messages);
@@ -793,9 +861,16 @@ export default function AgentSurface({
     }
   };
 
+  openSessionRef.current = openSession;
+
   /** A fresh session, on a clean surface, without touching the previous ones. */
   const startNewChat = () => {
+    setMirrorEnabled(true);
     createSession();
+    // Back to the bare URL: "new chat" has no conversation to name.
+    if (typeof window !== 'undefined' && window.location.pathname !== '/agent') {
+      window.history.pushState({}, '', '/agent');
+    }
     setChat([]);
     setDraft(EMPTY_DRAFT);
     setMissingFields([]);
@@ -1627,10 +1702,13 @@ export default function AgentSurface({
           <div className="w-5 h-[1px] bg-white/10 my-0.5" />
 
           {[
+            // Chats & products leads the rail: it is the only control here that
+            // opens a panel, so it belongs at the top level rather than buried
+            // between Photos and Help.
+            { id: 'orders', icon: History, label: 'Chats & products' },
             { id: 'search', icon: Search, label: 'Search' },
             { id: 'catalog', icon: LayoutGrid, label: 'Products' },
             { id: 'media', icon: ImageIcon, label: 'Photos' },
-            { id: 'orders', icon: History, label: 'Chats & products' },
             { id: 'guide', icon: HelpCircle, label: 'Help' }
           ].map((item) => {
             const IconComp = item.icon;
@@ -1779,8 +1857,11 @@ export default function AgentSurface({
             </button>
           )}
 
+          {/* One popover, two sections. These were two absolutely-positioned
+              panels offset by a guessed 56px, so whenever the store text was a
+              line longer the Instagram form landed on top of it. */}
           {storeMenuOpen && (
-            <div className="absolute right-0 top-[46px] z-50 w-[268px] rounded-2xl border border-white/12 bg-[#12141f]/97 backdrop-blur-xl p-3 shadow-[0_20px_50px_rgba(0,0,0,0.6)]">
+            <div className="absolute right-0 top-[calc(100%+8px)] z-50 w-[288px] max-h-[calc(100vh-90px)] overflow-y-auto rounded-2xl border border-white/12 bg-[#12141f]/97 backdrop-blur-xl p-3 shadow-[0_20px_50px_rgba(0,0,0,0.6)]">
               {(storeConnected || storeNeedsRenewal) && !forceConnectForm ? (
                 <>
                   <p className="text-[11.5px] leading-relaxed text-slate-300">
@@ -1860,7 +1941,7 @@ export default function AgentSurface({
               and that token needs none of it. Tucked into this menu on purpose:
               it is a debugging aid, not the product flow. */}
           {storeMenuOpen && ig.configured && (
-            <div className="absolute right-0 top-[46px] z-50 mt-[56px] w-[288px] rounded-2xl border border-white/12 bg-[#12141f]/97 backdrop-blur-xl p-3 shadow-[0_20px_50px_rgba(0,0,0,0.6)]">
+            <div className="mt-3 border-t border-white/10 pt-3">
               <p className="text-[10px] font-semibold tracking-[0.12em] uppercase text-slate-400">
                 Instagram token (fallback)
               </p>
@@ -2280,7 +2361,7 @@ export default function AgentSurface({
             {/* Docked composer. One element, moved here once a turn exists, so the
                 input is never remounted and never loses focus mid-conversation. */}
             {hasConversation && (
-              <div className="fixed inset-x-0 bottom-0 z-40 flex justify-center px-4 pb-4 pt-6 pointer-events-none bg-gradient-to-t from-[#070912] via-[#070912]/85 to-transparent">
+              <div className="fixed inset-x-0 bottom-0 z-40 flex justify-center px-4 pb-6 pt-6 pointer-events-none bg-gradient-to-t from-[#070912] via-[#070912]/85 to-transparent">
                 <div className="w-full max-w-[680px] pointer-events-auto">{composerNode}</div>
               </div>
             )}
@@ -2400,7 +2481,12 @@ export default function AgentSurface({
       )}
 
       {/* Subtle Bottom Footer Spacer */}
-      <footer className="relative z-20 pb-3 text-center text-[11px] text-slate-500">
+      {/* The docked composer is fixed at the bottom with a gradient, and this
+          footer used to render underneath it — "Karobarflow • Shopify &
+          Instagram Voice Commerce" showed through the composer's text field. It
+          is hidden once the composer docks; the composer is the bottom of the
+          page at that point. */}
+      <footer className={`relative z-20 pb-3 text-center text-[11px] text-slate-500 ${hasConversation ? 'hidden' : ''}`}>
         <span>Karobarflow • Shopify &amp; Instagram Voice Commerce</span>
       </footer>
     </div>
