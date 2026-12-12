@@ -117,6 +117,44 @@ export type ShopifyOAuthStateRow = {
   expires_at: string;
 };
 
+export type InstagramAccountRow = {
+  id: string;
+  org_id: string;
+  ig_user_id: string;
+  username: string | null;
+  account_type: string | null;
+  page_id: string | null;
+  page_name: string | null;
+  connection_status: "connected" | "revoked" | "invalid_token";
+  scopes: string[];
+  token_expires_at: string | null;
+  last_verified_at: string | null;
+  last_error: string | null;
+  created_by: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type InstagramCredentialRow = {
+  instagram_account_id: string;
+  ciphertext: string;
+  iv: string;
+  auth_tag: string;
+  key_version: number;
+  created_at: string;
+  updated_at: string;
+};
+
+export type InstagramOAuthStateRow = {
+  state: string;
+  org_id: string;
+  user_id: string;
+  return_to: string;
+  created_at: string;
+  expires_at: string;
+  consumed_at: string | null;
+};
+
 export type ProductPreviewRow = {
   id: string;
   org_id: string;
@@ -341,6 +379,9 @@ export type Database = {
       store_credentials: TableDef<StoreCredentialRow, "store_id" | "ct_b64" | "iv_b64" | "tag_b64">;
       connection_attempts: TableDef<ConnectionAttemptRow, "org_id" | "shop_domain" | "grant_type" | "status">;
       shopify_oauth_states: TableDef<ShopifyOAuthStateRow, "state" | "org_id" | "user_id" | "shop_domain">;
+      instagram_accounts: TableDef<InstagramAccountRow, "org_id" | "ig_user_id">;
+      instagram_credentials: TableDef<InstagramCredentialRow, "instagram_account_id" | "ciphertext" | "iv" | "auth_tag">;
+      instagram_oauth_states: TableDef<InstagramOAuthStateRow, "state" | "org_id" | "user_id">;
       product_previews: TableDef<
         ProductPreviewRow,
         "org_id" | "product_id" | "revision_number" | "payload_hash" | "listing"

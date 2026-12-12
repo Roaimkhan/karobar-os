@@ -1,0 +1,338 @@
+import "server-only";
+
+import { randomBytes } from "crypto";
+import { adminClient } from "@/lib/supabase/admin";
+import { AppError } from "@/lib/errors";
+import { sealSecret } from "@/lib/crypto";
+
+/**
+ * Meta / Instagram Business Login OAuth.
+ *
+ * Flow (authorization code, no client secret in the browser):
+ *   1. /api/instagram/connect writes a single-use state row bound to org + user
+ *      and redirects to the Meta dialog.
+ *   2. Meta returns to /api/instagram/callback with ?code&state.
+ *   3. The code is exchanged server-side for a short-lived user token, which is
+ *      exchanged again for a long-lived one (~60 days).
+ *   4. /me/accounts gives the Facebook Pages; each page's
+ *      instagram_business_account is the IG account we can publish for.
+ *   5. The token is sealed with AES-256-GCM and the account is recorded.
+ *
+ * Nothing about the token is ever returned to the browser.
+ */
+
+const GRAPH = "https://graph.facebook.com";
+
+/** Pinned: a version bump is a deliberate change, not an accident of "latest". */
+export const META_GRAPH_VERSION = process.env.META_GRAPH_VERSION ?? "v21.0";
+
+export const INSTAGRAM_SCOPES = [
+  "instagram_basic",
+  "instagram_content_publish",
+  "pages_show_list",
+  "pages_read_engagement",
+] as const;
+
+export function metaAppId(): string | null {
+  return process.env.META_APP_ID?.trim() || null;
+}
+
+export function metaAppSecret(): string | null {
+  return process.env.META_APP_SECRET?.trim() || null;
+}
+
+export function metaOAuthConfigured(): boolean {
+  return Boolean(metaAppId() && metaAppSecret());
+}
+
+/**
+ * The redirect URI must be byte-identical to the one registered in the Meta app,
+ * otherwise Meta rejects the dialog. Explicit env wins; the fallbacks keep local
+ * dev and the deployed alias working without extra setup.
+ */
+export function metaRedirectUri(): string {
+  const explicit = process.env.META_REDIRECT_URI?.trim();
+  if (explicit) return explicit;
+  const base =
+    process.env.APP_URL?.trim() ||
+    (process.env.VERCEL_PROJECT_PRODUCTION_URL
+      ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`
+      : "http://localhost:3000");
+  return `${base.replace(/\/+$/, "")}/api/instagram/callback`;
+}
+
+export function authorizeUrl(state: string): string {
+  const params = new URLSearchParams({
+    client_id: metaAppId() ?? "",
+    redirect_uri: metaRedirectUri(),
+    state,
+    response_type: "code",
+    scope: INSTAGRAM_SCOPES.join(","),
+  });
+  return `https://www.facebook.com/${META_GRAPH_VERSION}/dialog/oauth?${params.toString()}`;
+}
+
+// --- state ------------------------------------------------------------------
+
+export async function createInstagramState(params: {
+  orgId: string;
+  userId: string;
+  returnTo: string;
+}): Promise<string> {
+  const db = adminClient();
+  const state = randomBytes(32).toString("hex");
+  const { error } = await db.from("instagram_oauth_states").insert({
+    state,
+    org_id: params.orgId,
+    user_id: params.userId,
+    return_to: params.returnTo.startsWith("/") ? params.returnTo : "/agent",
+  });
+  if (error) throw new AppError("oauth_state_failed", 500, "Could not start the Instagram connection.");
+  return state;
+}
+
+export async function consumeInstagramState(state: string): Promise<{
+  orgId: string;
+  userId: string;
+  returnTo: string;
+}> {
+  const db = adminClient();
+  const { data: row } = await db
+    .from("instagram_oauth_states")
+    .update({ consumed_at: new Date().toISOString() })
+    .eq("state", state)
+    .is("consumed_at", null)
+    .gt("expires_at", new Date().toISOString())
+    .select("org_id, user_id, return_to")
+    .maybeSingle();
+
+  if (!row) throw new AppError("oauth_state_invalid", 400, "This Instagram link is invalid or has expired.");
+  return { orgId: row.org_id as string, userId: row.user_id as string, returnTo: row.return_to as string };
+}
+
+// --- graph ------------------------------------------------------------------
+
+type GraphError = { error?: { message?: string; type?: string; code?: number } };
+
+async function graphGet<T>(path: string, params: Record<string, string>): Promise<T> {
+  const url = `${GRAPH}/${META_GRAPH_VERSION}/${path}?${new URLSearchParams(params).toString()}`;
+  const res = await fetch(url, { cache: "no-store" });
+  const json = (await res.json().catch(() => ({}))) as T & GraphError;
+  if (!res.ok || json.error) {
+    throw new AppError(
+      "meta_api_error",
+      502,
+      // Meta's own message is the only useful explanation; never echo the token.
+      json.error?.message ?? "Instagram did not accept that request.",
+    );
+  }
+  return json;
+}
+
+/** code -> short-lived user token. */
+export async function exchangeCode(code: string): Promise<string> {
+  const json = await graphGet<{ access_token?: string }>("oauth/access_token", {
+    client_id: metaAppId() ?? "",
+    client_secret: metaAppSecret() ?? "",
+    redirect_uri: metaRedirectUri(),
+    code,
+  });
+  if (!json.access_token) {
+    throw new AppError("token_exchange_failed", 502, "Instagram did not return an access token.");
+  }
+  return json.access_token;
+}
+
+/** short-lived -> long-lived (~60 days). Falls back to the short token on failure. */
+export async function longLivedToken(shortToken: string): Promise<{ token: string; expiresAt: string | null }> {
+  try {
+    const json = await graphGet<{ access_token?: string; expires_in?: number }>("oauth/access_token", {
+      grant_type: "fb_exchange_token",
+      client_id: metaAppId() ?? "",
+      client_secret: metaAppSecret() ?? "",
+      fb_exchange_token: shortToken,
+    });
+    const token = json.access_token ?? shortToken;
+    const expiresAt = json.expires_in ? new Date(Date.now() + json.expires_in * 1000).toISOString() : null;
+    return { token, expiresAt };
+  } catch {
+    return { token: shortToken, expiresAt: null };
+  }
+}
+
+export type ConnectedInstagramAccount = {
+  igUserId: string;
+  username: string | null;
+  accountType: string | null;
+  pageId: string | null;
+  pageName: string | null;
+  token: string;
+  expiresAt: string | null;
+  scopes: string[];
+};
+
+/**
+ * Resolves the Instagram Business/Creator account behind the Facebook Pages the
+ * seller granted. Instagram-login-only accounts have no `instagram_business_account`,
+ * so we look for it and explain plainly when it is missing.
+ */
+/** The two-step exchange the callback needs, in one call. */
+export async function exchangeCodeForLongLivedToken(code: string): Promise<{ token: string; expiresAt: string | null }> {
+  const short = await exchangeCode(code);
+  return longLivedToken(short);
+}
+
+export async function resolveInstagramAccount(token: string, scopes: string[]): Promise<ConnectedInstagramAccount> {
+  const pages = await graphGet<{
+    data?: Array<{
+      id: string;
+      name?: string;
+      access_token?: string;
+      instagram_business_account?: { id: string; username?: string };
+    }>;
+  }>("me/accounts", {
+    // A page token is what publishing needs; ask for the full page object.
+    fields: "id,name,access_token,instagram_business_account{id,username}",
+    access_token: token,
+  });
+
+  const withIg = (pages.data ?? []).find((p) => p.instagram_business_account?.id);
+  if (!withIg?.instagram_business_account) {
+    throw new AppError(
+      "no_instagram_business_account",
+      409,
+      "No Instagram Business or Creator account is linked to your Facebook Pages. Link one in the Instagram app, then connect again.",
+    );
+  }
+
+  const igId = withIg.instagram_business_account.id;
+  const pageToken = withIg.access_token ?? token;
+
+  // account_type tells us whether Instagram will accept content publishing.
+  let username = withIg.instagram_business_account.username ?? null;
+  let accountType: string | null = null;
+  try {
+    const me = await graphGet<{ username?: string; account_type?: string }>(igId, {
+      fields: "username,account_type",
+      access_token: pageToken,
+    });
+    username = me.username ?? username;
+    accountType = me.account_type ?? null;
+  } catch {
+    /* non-fatal: the id is what publishing uses */
+  }
+
+  return {
+    igUserId: igId,
+    username,
+    accountType,
+    pageId: withIg.id,
+    pageName: withIg.name ?? null,
+    // The Page token is the one that can publish on the IG account's behalf.
+    token: pageToken,
+    expiresAt: null,
+    scopes,
+  };
+}
+
+/** Seals the token and upserts the account for this org. */
+export async function saveInstagramAccount(params: {
+  orgId: string;
+  userId: string;
+  account: ConnectedInstagramAccount;
+  tokenExpiresAt: string | null;
+}): Promise<{ id: string; igUserId: string; username: string | null }> {
+  const db = adminClient();
+
+  const { data: row, error } = await db
+    .from("instagram_accounts")
+    .upsert(
+      {
+        org_id: params.orgId,
+        ig_user_id: params.account.igUserId,
+        username: params.account.username,
+        account_type: params.account.accountType,
+        page_id: params.account.pageId,
+        page_name: params.account.pageName,
+        connection_status: "connected",
+        scopes: params.account.scopes,
+        token_expires_at: params.tokenExpiresAt ?? params.account.expiresAt,
+        last_verified_at: new Date().toISOString(),
+        last_error: null,
+        created_by: params.userId,
+      },
+      { onConflict: "ig_user_id" },
+    )
+    .select("id, ig_user_id, username")
+    .single();
+
+  if (error || !row) {
+    throw new AppError("instagram_save_failed", 500, "The Instagram account could not be saved.");
+  }
+
+  // Re-seal on every connect: a rotated token replaces the old ciphertext.
+  const sealed = sealSecret(params.account.token);
+  const { error: credErr } = await db.from("instagram_credentials").upsert(
+    {
+      instagram_account_id: row.id,
+      // Stored base64, the same shape the Shopify credential table uses.
+      ciphertext: sealed.ciphertext.toString("base64"),
+      iv: sealed.iv.toString("base64"),
+      auth_tag: sealed.authTag.toString("base64"),
+      key_version: sealed.keyVersion,
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: "instagram_account_id" },
+  );
+  if (credErr) throw new AppError("instagram_token_save_failed", 500, "The Instagram token could not be stored.");
+
+  await db.from("audit_log").insert({
+    org_id: params.orgId,
+    actor_type: "user",
+    actor_id: params.userId,
+    action: "instagram.connected",
+    entity_type: "instagram_account",
+    entity_id: row.id,
+    // Never the token, never the scopes' payload — just what was linked.
+    metadata: { ig_user_id: params.account.igUserId, username: params.account.username, page_id: params.account.pageId },
+  });
+
+  return { id: row.id as string, igUserId: row.ig_user_id as string, username: (row.username as string | null) ?? null };
+}
+
+export async function disconnectInstagram(orgId: string, userId: string): Promise<void> {
+  const db = adminClient();
+  const { data } = await db
+    .from("instagram_accounts")
+    .update({ connection_status: "revoked" })
+    .eq("org_id", orgId)
+    .select("id");
+  await db.from("audit_log").insert({
+    org_id: orgId,
+    actor_type: "user",
+    actor_id: userId,
+    action: "instagram.disconnected",
+    entity_type: "instagram_account",
+    entity_id: data?.[0]?.id ?? null,
+    metadata: {},
+  });
+}
+
+/** Whether this workspace has a live Instagram connection. */
+export async function instagramStatus(orgId: string): Promise<{
+  connected: boolean;
+  username: string | null;
+}> {
+  const db = adminClient();
+  const { data } = await db
+    .from("instagram_accounts")
+    .select("username, connection_status")
+    .eq("org_id", orgId)
+    .order("created_at", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  return {
+    connected: data?.connection_status === "connected",
+    username: (data?.username as string | null) ?? null,
+  };
+}
