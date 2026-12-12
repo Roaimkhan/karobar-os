@@ -152,6 +152,10 @@ function describeShotFailure(failures: Array<PromiseRejectedResult>): string {
       } else {
         reasons.add(err.userMessage);
       }
+    } else if (err instanceof Error && /upload_failed|storage|credential|configured/i.test(err.message)) {
+      // The generation succeeded but S3 refused the bytes. This is a deployment
+      // problem, not a model problem, and saying so saves an hour of guessing.
+      reasons.add("the studio image could not be saved to object storage (check AWS_S3_BUCKET and the access key)");
     } else {
       reasons.add("of an unexpected error");
     }

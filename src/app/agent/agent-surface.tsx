@@ -723,6 +723,10 @@ export default function AgentSurface({
   const sendTurn = async (text: string, audio?: { base64: string; mimeType: string }) => {
     const trimmed = text.trim();
     if (!trimmed && !attachedPhoto && !audio) return;
+    // One turn at a time. A second submit while the first is streaming used to
+    // queue a duplicate request behind the same photo, and the second run (which
+    // regenerates images) looked like a freeze.
+    if (thinking) return;
 
     if (pendingUploadRef.current) {
       setNotice('Waiting for your photo to finish uploading…');
@@ -737,10 +741,17 @@ export default function AgentSurface({
     const history = [...chat];
     setChat([...history, { role: 'user', text: trimmed || (audio ? '(voice answer)' : '(photo attached)') }]);
 
+    // A turn that never answers is indistinguishable from a crash. Cap it well
+    // under the server's 300s wall and say what happened instead of spinning.
+    const controller = new AbortController();
+    const watchdog = setTimeout(() => controller.abort(), 150_000);
+    status.start(trimmed ? 'The agent is thinking…' : 'Looking at your photo…');
+
     try {
       const res = await fetch('/api/v1/voice/turn', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           text: trimmed || null,
           // The photo travels as a storage path when we have one, so the server
@@ -830,6 +841,9 @@ export default function AgentSurface({
         }
       };
 
+      setThinking(true);
+      setNotice('Working… this can take a minute while the photos render.');
+
       // NDJSON can split mid-line across chunks, so only whole lines are parsed.
       for (;;) {
         const { done, value } = await reader.read();
@@ -841,8 +855,17 @@ export default function AgentSurface({
       }
       if (buffer.trim()) handleLine(buffer);
     } catch (err) {
-      setTurnError(err instanceof Error ? err.message : 'The agent could not answer that.');
+      const aborted = err instanceof Error && err.name === 'AbortError';
+      setTurnError(
+        aborted
+          ? 'The agent took too long and stopped. Your product and photo are saved — try again, or open Chats to recover it.'
+          : err instanceof Error
+            ? err.message
+            : 'The agent could not answer that.',
+      );
+      status.finish(aborted ? 'The agent timed out' : 'The agent could not answer', 'error');
     } finally {
+      clearTimeout(watchdog);
       setThinking(false);
       setRunActive(false);
     }
