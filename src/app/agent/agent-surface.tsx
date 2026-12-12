@@ -648,6 +648,18 @@ export default function AgentSurface({
     window.history.replaceState({}, '', url.toString());
   }, [refreshInstagram]);
 
+  /**
+   * Dev-mode rule that silently blocks everyone: while the Meta app is in
+   * Development mode, only accounts holding an app role (Instagram Tester) can
+   * authorise it. A merchant hitting that sees the consent screen fail with no
+   * explanation, so the connect action explains it BEFORE sending them out.
+   *
+   * We cannot read the app's mode from here, so this is a one-time advisory on
+   * the control itself rather than a gate that could be wrong.
+   */
+  const DEV_MODE_NOTE =
+    'Meta only lets accounts with an app role (Instagram Tester) connect while the app is in Development mode.';
+
   const disconnectInstagramAccount = async () => {
     setIgBusy(true);
     setStoreError(null);
@@ -1674,7 +1686,11 @@ export default function AgentSurface({
                 }
               }}
               disabled={igBusy}
-              title={ig.connected ? `Connected as @${ig.username ?? 'instagram'}` : 'Connect an Instagram account'}
+              title={
+                ig.connected
+                  ? `Connected as @${ig.username ?? 'instagram'}`
+                  : `Connect an Instagram account. ${DEV_MODE_NOTE}`
+              }
               className="px-4 py-2 rounded-full bg-gradient-to-r from-[#b3386b] via-[#c13584] to-[#e1306c] hover:brightness-110 text-white text-xs sm:text-sm font-semibold flex items-center gap-2 shadow-[0_6px_20px_rgba(193,53,132,0.4)] border border-pink-200/25 transition-all disabled:opacity-60 cursor-pointer"
             >
               <span className={`w-2 h-2 rounded-full ${ig.connected ? 'bg-emerald-300' : 'bg-white/70'}`} />
@@ -1996,6 +2012,7 @@ export default function AgentSurface({
                     onClick={() => {
                       window.location.href = '/api/instagram/connect?return_to=/agent';
                     }}
+                    title={`Connect an Instagram account. ${DEV_MODE_NOTE}`}
                     className="group relative inline-flex items-center gap-2.5 px-5 py-3 rounded-full bg-gradient-to-r from-[#b3386b] via-[#c13584] to-[#e1306c] hover:brightness-110 text-white border border-pink-200/30 shadow-[0_12px_32px_rgba(193,53,132,0.35)] transition-all duration-300 cursor-pointer"
                   >
                     <InstagramLogo className="w-4 h-4" />
