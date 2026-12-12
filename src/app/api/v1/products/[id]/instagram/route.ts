@@ -10,6 +10,8 @@ import {
   loadInstagramAccount,
   publishImagePost,
 } from "@/lib/instagram/publish";
+import { StorageError } from "@/lib/storage/s3";
+import { recordTurnFailure } from "@/lib/turn-failures";
 
 /**
  * POST /api/v1/products/:id/instagram
@@ -42,8 +44,13 @@ const Body = z.object({
 
 export async function POST(req: Request, ctx: { params: Promise<{ id: string }> }) {
   const requestId = crypto.randomUUID();
+  let stage = "start";
+  let orgIdForLog = "";
+  let userIdForLog: string | null = null;
   try {
     const tenant = await requireTenant();
+    orgIdForLog = tenant.orgId;
+    userIdForLog = tenant.userId ?? null;
     assertCanMutate(tenant);
 
     const { id } = await ctx.params;
@@ -69,6 +76,12 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       execute: async () => {
         const db = adminClient();
 
+        // Named so a failure can say WHERE it happened instead of collapsing into
+        // "something went wrong". Publishing has four places it can break —
+        // reading the account, sealing URLs, Instagram's container, and the
+        // publish call itself — and they have completely different fixes.
+        stage = "account";
+
         const { data: product } = await db
           .from("products")
           .select("id, org_id, title_hint, description_facts, status, approved_revision_id")
@@ -81,6 +94,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
         // The account is resolved from the org, so a stale product row can never
         // push a post into someone else's feed.
         const account = await loadInstagramAccount(tenant.orgId);
+        stage = "images";
 
         // The approved revision is the merchant's decision; falling back to the
         // newest draft would post something they never approved.
@@ -135,6 +149,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
             .trim()
             .slice(0, 2200);
 
+        stage = "publish";
         const result = await publishImagePost({
           account,
           imagePaths: chosen,
@@ -206,7 +221,61 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
         { status: err.retryable ? 503 : 422 },
       );
     }
+    // A storage failure is a real, explainable condition — not an internal fault.
+    // It used to reach the merchant as "Something went wrong", which named
+    // nothing and suggested nothing.
+    if (err instanceof StorageError) {
+      return NextResponse.json(
+        {
+          error: {
+            code: err.code,
+            message:
+              err.code === "storage_not_configured"
+                ? "The media store is not configured, so Instagram has nothing to fetch. Set the AWS storage variables."
+                : `The studio images could not be read from storage (${err.code}). Try again, or regenerate the images.`,
+            requestId,
+          },
+        },
+        { status: 503 },
+      );
+    }
+
     const { status, body } = toPublicError(err, requestId);
+
+    // Record what actually happened. Without this the only trace of a failed post
+    // is two idempotency rows and a merchant-visible shrug.
+    await recordTurnFailure({
+      orgId: orgIdForLog,
+      userId: userIdForLog,
+      requestId,
+      code: body.error.code,
+      message: body.error.message,
+      detail: `${stage}: ${err instanceof Error ? `${err.name}: ${err.message}` : String(err)}`,
+      status,
+    });
+
+    // If the failure is ours rather than the merchant's, say which step broke.
+    // The message stays short and never includes the raw exception.
+    if (status >= 500) {
+      const step =
+        stage === "account"
+          ? "reading the connected account"
+          : stage === "images"
+            ? "preparing the studio images"
+            : stage === "publish"
+              ? "talking to Instagram"
+              : "starting the request";
+      return NextResponse.json(
+        {
+          error: {
+            code: body.error.code,
+            message: `The post failed while ${step}. This is on our side, not yours — try once more, and if it happens again the trace id below identifies it.`,
+            requestId,
+          },
+        },
+        { status },
+      );
+    }
     return NextResponse.json(body, { status });
   }
 }
