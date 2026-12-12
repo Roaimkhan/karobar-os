@@ -33,7 +33,7 @@ export async function GET(req: Request) {
       throw new AppError(
         "instagram_not_configured",
         503,
-        "Instagram is not configured on this deployment: set META_APP_ID and META_APP_SECRET.",
+        "Instagram is not configured on this deployment: set INSTA_APP_ID and INSTA_APP_SECRET.",
       );
     }
 

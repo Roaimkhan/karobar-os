@@ -24,7 +24,8 @@ import { sealSecret } from "@/lib/crypto";
 const GRAPH = "https://graph.facebook.com";
 
 /** Pinned: a version bump is a deliberate change, not an accident of "latest". */
-export const META_GRAPH_VERSION = process.env.META_GRAPH_VERSION ?? "v21.0";
+export const META_GRAPH_VERSION =
+  envFirst("INSTA_GRAPH_VERSION", "META_GRAPH_VERSION", "INSTAGRAM_GRAPH_VERSION") ?? "v21.0";
 
 export const INSTAGRAM_SCOPES = [
   "instagram_basic",
@@ -33,12 +34,27 @@ export const INSTAGRAM_SCOPES = [
   "pages_read_engagement",
 ] as const;
 
+/**
+ * Env aliases.
+ *
+ * The deployment labels these INSTA_APP_*; META_* stays supported so an existing
+ * setup keeps working. First non-empty value wins, so either naming is correct
+ * and no one has to rename a variable to get connected.
+ */
+function envFirst(...keys: string[]): string | null {
+  for (const key of keys) {
+    const value = process.env[key]?.trim();
+    if (value) return value;
+  }
+  return null;
+}
+
 export function metaAppId(): string | null {
-  return process.env.META_APP_ID?.trim() || null;
+  return envFirst("INSTA_APP_ID", "META_APP_ID", "INSTAGRAM_APP_ID");
 }
 
 export function metaAppSecret(): string | null {
-  return process.env.META_APP_SECRET?.trim() || null;
+  return envFirst("INSTA_APP_SECRET", "META_APP_SECRET", "INSTAGRAM_APP_SECRET", "INSTA_APP_CLIENT_SECRET");
 }
 
 export function metaOAuthConfigured(): boolean {
@@ -51,7 +67,7 @@ export function metaOAuthConfigured(): boolean {
  * dev and the deployed alias working without extra setup.
  */
 export function metaRedirectUri(): string {
-  const explicit = process.env.META_REDIRECT_URI?.trim();
+  const explicit = envFirst("INSTA_REDIRECT_URI", "META_REDIRECT_URI", "INSTAGRAM_REDIRECT_URI");
   if (explicit) return explicit;
   const base =
     process.env.APP_URL?.trim() ||
