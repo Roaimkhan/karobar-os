@@ -768,12 +768,24 @@ export default function AgentSurface({
       });
 
       if (!res.ok) {
-        const json = await res.json().catch(() => ({}));
-        // Prefer the server's own explanation (it may carry a `detail`) over a
-        // generic line, so a failure is actionable rather than mysterious.
+        // Read the body as TEXT first. `res.json()` on a non-JSON body (the
+        // platform's own 413/504 plain-text pages, a proxy error page) used to
+        // throw and be swallowed by `.catch(() => ({}))`, which is exactly how a
+        // specific failure turned into the useless generic sentence.
+        const raw = await res.text().catch(() => '');
+        let json: any = null;
+        try {
+          json = raw ? JSON.parse(raw) : null;
+        } catch {
+          json = null;
+        }
         const detail = json?.error?.detail ? ` (${json.error.detail})` : '';
         const action = json?.error?.action ? ` ${json.error.action}` : '';
-        throw new Error((json?.error?.message ?? 'The agent could not answer that.') + detail + action);
+        const reason =
+          json?.error?.message ??
+          // Not our JSON: show the platform's own words, trimmed, plus the code.
+          (raw.trim() ? `${raw.trim().slice(0, 160)}` : `HTTP ${res.status}`);
+        throw new Error(`[${res.status}] ${reason}${detail}${action}`);
       }
       if (!res.body) throw new Error('The agent sent no data. Please try again.');
 

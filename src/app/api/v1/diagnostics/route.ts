@@ -11,6 +11,7 @@ import {
   generateJsonConversation,
 } from "@/lib/gemini";
 import { getObject, storageConfigured, S3_BUCKET } from "@/lib/storage/s3";
+import { adminClient } from "@/lib/supabase/admin";
 
 /**
  * GET /api/v1/diagnostics
@@ -149,6 +150,19 @@ export async function GET() {
       }
     }
 
+    // --- the last few failed turns, verbatim --------------------------------
+    let recentFailures: unknown[] = [];
+    try {
+      const { data } = await adminClient()
+        .from("turn_failures" as never)
+        .select("created_at,status,code,message,detail,request_id")
+        .order("created_at", { ascending: false })
+        .limit(8);
+      recentFailures = (data as unknown[] | null) ?? [];
+    } catch {
+      recentFailures = [];
+    }
+
     const blocking = checks.filter((c) => !c.ok && !c.optional);
     return NextResponse.json(
       {
@@ -156,6 +170,7 @@ export async function GET() {
           ok: blocking.length === 0,
           blocking: blocking.map((c) => c.name),
           checks,
+          recent_failures: recentFailures,
           models: {
             text: GEMINI_TEXT_MODEL,
             voice: GEMINI_VOICE_MODEL,

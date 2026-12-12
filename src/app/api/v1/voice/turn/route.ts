@@ -17,6 +17,7 @@ import {
 import { VOICE_SYSTEM_PROMPT, draftBlock, historyBlock } from "@/lib/voice/prompt";
 import { runListingPipeline } from "@/lib/voice/pipeline";
 import { encodeEvent, type VoiceStreamEvent } from "@/lib/voice/events";
+import { recordTurnFailure } from "@/lib/turn-failures";
 
 /**
  * POST /api/v1/voice/turn
@@ -89,8 +90,14 @@ const DEVANAGARI = /[\u0900-\u097F]/;
 
 export async function POST(req: Request) {
   const requestId = crypto.randomUUID();
+  // Kept outside the try so the failure log can be scoped even if the throw
+  // happened after tenancy resolved.
+  let orgId: string | null = null;
+  let userId: string | null = null;
   try {
     const tenant = await requireTenant();
+    orgId = tenant.orgId;
+    userId = tenant.userId ?? null;
     assertCanMutate(tenant);
 
     const parsed = Body.safeParse((await req.json().catch(() => null)) ?? {});
@@ -296,70 +303,77 @@ export async function POST(req: Request) {
       },
     });
   } catch (err) {
-    // The message is logged with the request id; the response carries a short,
-    // non-sensitive detail so "could not answer" is never the only clue.
+    // Every failure is logged with its request id AND persisted, because the
+    // merchant only ever reports "it did not work" and Vercel's log UI is not
+    // readable from here. The persisted row is what makes the next diagnosis a
+    // lookup instead of a guess.
     console.error("[voice/turn]", requestId, err);
+
+    const fail = (status: number, code: string, message: string, action?: string, detail?: string) => {
+      const body = { error: { code, message, action, detail, requestId } };
+      void recordTurnFailure({
+        orgId: orgId ?? "unknown",
+        userId,
+        requestId,
+        code,
+        message,
+        detail: detail ?? (err instanceof Error ? err.message : String(err)),
+        status,
+      });
+      return NextResponse.json(body, { status });
+    };
+
     // A provider-side rejection of the clip/photo is the merchant's input, not a
     // server crash — report it as such instead of a generic 500.
     if (err instanceof GeminiError && err.code === "bad_request") {
-      return NextResponse.json(
-        { error: { code: "unreadable_media", message: err.userMessage, requestId } },
-        { status: 422 },
-      );
+      return fail(422, "unreadable_media", err.userMessage, undefined, (err as Error).message);
     }
+
     // A spent allowance or an unreadable key is the single most likely reason a
     // turn dies on a free-tier deployment, so it gets its own plain-English body
     // instead of a generic 500 the merchant cannot act on.
     if (err instanceof GeminiError && (err.code === "quota_exhausted" || err.code === "billing_required")) {
-      return NextResponse.json(
-        {
-          error: {
-            code: err.code,
-            message: err.userMessage,
-            action:
-              "Open https://aistudio.google.com/apikey and enable billing on this key, or replace GEMINI_API_KEY with a key that still has allowance.",
-            requestId,
-          },
-        },
-        { status: 503 },
+      return fail(
+        503,
+        err.code,
+        err.userMessage,
+        "Open https://aistudio.google.com/apikey and enable billing on this key, or replace GEMINI_API_KEY with a key that still has allowance.",
       );
     }
     if (err instanceof GeminiError && (err.code === "unauthorized" || err.code === "model_unavailable")) {
-      return NextResponse.json(
-        {
-          error: {
-            code: err.code,
-            message:
-              err.code === "unauthorized"
-                ? "The Gemini API key on this deployment was rejected."
-                : "The configured Gemini model name does not exist for this key.",
-            action: "Check GEMINI_API_KEY and GEMINI_TEXT_MODEL in the production environment.",
-            requestId,
-          },
-        },
-        { status: 503 },
+      return fail(
+        503,
+        err.code,
+        err.code === "unauthorized"
+          ? "The Gemini API key on this deployment was rejected."
+          : "The configured Gemini model name does not exist for this key.",
+        "Check GEMINI_API_KEY and GEMINI_TEXT_MODEL in the production environment.",
       );
     }
     if (err instanceof GeminiError && err.retryable) {
-      return NextResponse.json(
-        {
-          error: {
-            code: "ai_overloaded",
-            message: "The voice model is busy right now. Say that again in a moment.",
-            requestId,
-          },
-        },
-        { status: 503 },
-      );
+      return fail(503, "ai_overloaded", "The voice model is busy right now. Say that again in a moment.");
     }
+    if (err instanceof GeminiError) {
+      // Anything else the provider said, said plainly: an untyped GeminiError
+      // must never collapse into "the agent could not answer".
+      return fail(503, err.code, err.userMessage);
+    }
+
     const { status, body } = toPublicError(err, requestId);
-    // Attach the underlying message for non-AppError failures, trimmed: a bare
-    // "could not answer" gives the merchant (and us) nothing to act on.
     if (!(err instanceof AppError)) {
       const detail = err instanceof Error ? err.message.slice(0, 180) : "unknown error";
       const typed = body as { error: { code: string; message: string; detail?: string } };
       typed.error.code = typed.error.code || "voice_turn_failed";
       typed.error.detail = detail;
+      void recordTurnFailure({
+        orgId: orgId ?? "unknown",
+        userId,
+        requestId,
+        code: typed.error.code,
+        message: typed.error.message,
+        detail,
+        status,
+      });
     }
     return NextResponse.json(body, { status });
   }
