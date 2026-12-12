@@ -14,6 +14,11 @@ import { AppError } from "@/lib/errors";
  */
 
 export const GEMINI_IMAGE_MODEL = process.env.GEMINI_IMAGE_MODEL ?? "gemini-3.1-flash-image";
+
+/** Second choice for the studio shots, cheap tier (free tier has a bigger daily
+ *  allowance per model, so it is often the only one still standing). */
+export const GEMINI_IMAGE_FALLBACK_MODEL =
+  process.env.GEMINI_IMAGE_FALLBACK_MODEL || "gemini-3.1-flash-lite-image";
 export const GEMINI_TEXT_MODEL = process.env.GEMINI_TEXT_MODEL ?? "gemini-3-flash-preview";
 
 /**
@@ -24,9 +29,21 @@ export const GEMINI_TEXT_MODEL = process.env.GEMINI_TEXT_MODEL ?? "gemini-3-flas
  * GEMINI_TEXT_MODEL so a failure in one lane never takes out the other.
  */
 /** Steady small model used when the voice model is overloaded (503). */
-export const GEMINI_VOICE_FALLBACK_MODEL = process.env.GEMINI_VOICE_FALLBACK_MODEL || "gemini-3.5-flash-lite";
+export const GEMINI_VOICE_FALLBACK_MODEL =
+  process.env.GEMINI_VOICE_FALLBACK_MODEL || "gemini-3.5-flash-lite";
 
 export const GEMINI_VOICE_MODEL = process.env.GEMINI_VOICE_MODEL ?? "gemini-4-hydrogen";
+
+/**
+ * Last resort when the two preferred models are out of allowance.
+ *
+ * Free-tier quota is counted PER MODEL PER DAY, so a spent daily allowance on
+ * the preferred model says nothing about the others. The cheaper the model, the
+ * larger its daily allowance, so the chain ends on a small Flash-Lite rather than
+ * failing the merchant's turn. It is also the right first fallback on a paid key:
+ * a turn that costs $0.02 instead of $1.10 is still a good turn.
+ */
+export const CHEAPEST_TEXT_MODEL = process.env.GEMINI_CHEAP_MODEL || "gemini-3.1-flash-lite";
 const API_ROOT = "https://generativelanguage.googleapis.com/v1beta";
 
 export function getGeminiApiKey(): string | null {
@@ -256,21 +273,44 @@ export async function generateStudioImage(params: {
    *  what the surrounding request can afford. */
   timeoutMs?: number;
 }): Promise<GeminiImageResult> {
-  const res = await callGemini(GEMINI_IMAGE_MODEL, {
-    contents: [
-      {
-        role: "user",
-        parts: [
-          { text: params.prompt },
-          { inlineData: { mimeType: params.sourceImage.mimeType, data: params.sourceImage.base64 } },
+  // Same model chain as the text lane: free-tier quota is per model per day, so
+  // a spent image allowance on one model must not end the merchant's run.
+  const models = [GEMINI_IMAGE_MODEL, GEMINI_IMAGE_FALLBACK_MODEL].filter(
+    (m, i, all) => all.indexOf(m) === i,
+  );
+  let res: GeminiResponse | null = null;
+  let lastErr: unknown = null;
+  for (const model of models) {
+    try {
+      res = await callGemini(model, {
+        contents: [
+          {
+            role: "user",
+            parts: [
+              { text: params.prompt },
+              { inlineData: { mimeType: params.sourceImage.mimeType, data: params.sourceImage.base64 } },
+            ],
+          },
         ],
-      },
-    ],
-    generationConfig: {
-      responseModalities: ["IMAGE"],
-      imageConfig: { aspectRatio: params.aspectRatio ?? "1:1", imageSize: params.imageSize ?? "1K" },
-    },
-  }, { timeoutMs: params.timeoutMs });
+        generationConfig: {
+          responseModalities: ["IMAGE"],
+          imageConfig: { aspectRatio: params.aspectRatio ?? "1:1", imageSize: params.imageSize ?? "1K" },
+        },
+      }, { timeoutMs: params.timeoutMs });
+      break;
+    } catch (err) {
+      lastErr = err;
+      // Only a quota/overload failure on this model is worth trying another one.
+      if (!(err instanceof GeminiError)) throw err;
+      if (!(err.code === "rate_limited" || err.code === "overloaded" || err.code === "model_unavailable")) {
+        throw err;
+      }
+    }
+  }
+  if (!res) {
+    if (lastErr instanceof GeminiError) throw lastErr;
+    throw new GeminiError("image_unavailable", "The image model could not be reached.");
+  }
 
   const parts = res.candidates?.[0]?.content?.parts ?? [];
   const imagePart = parts.find(
@@ -363,7 +403,7 @@ export async function generateJsonConversation(params: {
   // so retry with backoff, then fall back once to the small Flash-Lite model,
   // which is far steadier and strong enough for slot-filling JSON.
   const primary = params.model ?? GEMINI_VOICE_MODEL;
-  const chain = [primary, GEMINI_VOICE_FALLBACK_MODEL].filter(
+  const chain = [primary, GEMINI_VOICE_FALLBACK_MODEL, CHEAPEST_TEXT_MODEL].filter(
     (m, i, all) => all.indexOf(m) === i,
   );
 
@@ -389,11 +429,25 @@ export async function generateJsonConversation(params: {
         const dailyExhausted = err.code === "rate_limited" && err.quota?.kind === "day";
         if (dailyExhausted) break;
 
+        // A 402 means the billing balance is empty: every model in every lane is
+        // paused, so walking the chain only delays the same error by seconds.
+        if (err.code === "billing_required") throw err;
+
         const worthRetrying = err.retryable || err.code === "rate_limited";
         if (!worthRetrying) throw err;
         await new Promise((r) => setTimeout(r, 350 * (attempt + 1) + Math.random() * 250));
       }
     }
+  }
+  // Every model in the chain is out. If the last reason was a spent daily
+  // allowance, say so — "try again in a moment" would be a lie when the counter
+  // only resets at midnight Pacific.
+  if (lastErr instanceof GeminiError && lastErr.code === "rate_limited") {
+    throw new GeminiError(
+      "quota_exhausted",
+      "Every Gemini model this app can use has used up its daily free-tier allowance. Add billing to the Gemini API key, or use a different key, and turns will work again.",
+      lastErr.quota,
+    );
   }
   throw lastErr ?? new GeminiError("overloaded", "The model is momentarily overloaded.", null, true);
 }

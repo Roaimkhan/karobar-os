@@ -772,7 +772,8 @@ export default function AgentSurface({
         // Prefer the server's own explanation (it may carry a `detail`) over a
         // generic line, so a failure is actionable rather than mysterious.
         const detail = json?.error?.detail ? ` (${json.error.detail})` : '';
-        throw new Error((json?.error?.message ?? 'The agent could not answer that.') + detail);
+        const action = json?.error?.action ? ` ${json.error.action}` : '';
+        throw new Error((json?.error?.message ?? 'The agent could not answer that.') + detail + action);
       }
       if (!res.body) throw new Error('The agent sent no data. Please try again.');
 

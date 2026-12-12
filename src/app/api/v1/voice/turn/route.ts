@@ -307,6 +307,39 @@ export async function POST(req: Request) {
         { status: 422 },
       );
     }
+    // A spent allowance or an unreadable key is the single most likely reason a
+    // turn dies on a free-tier deployment, so it gets its own plain-English body
+    // instead of a generic 500 the merchant cannot act on.
+    if (err instanceof GeminiError && (err.code === "quota_exhausted" || err.code === "billing_required")) {
+      return NextResponse.json(
+        {
+          error: {
+            code: err.code,
+            message: err.userMessage,
+            action:
+              "Open https://aistudio.google.com/apikey and enable billing on this key, or replace GEMINI_API_KEY with a key that still has allowance.",
+            requestId,
+          },
+        },
+        { status: 503 },
+      );
+    }
+    if (err instanceof GeminiError && (err.code === "unauthorized" || err.code === "model_unavailable")) {
+      return NextResponse.json(
+        {
+          error: {
+            code: err.code,
+            message:
+              err.code === "unauthorized"
+                ? "The Gemini API key on this deployment was rejected."
+                : "The configured Gemini model name does not exist for this key.",
+            action: "Check GEMINI_API_KEY and GEMINI_TEXT_MODEL in the production environment.",
+            requestId,
+          },
+        },
+        { status: 503 },
+      );
+    }
     if (err instanceof GeminiError && err.retryable) {
       return NextResponse.json(
         {
