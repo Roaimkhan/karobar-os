@@ -18,6 +18,7 @@ import {
   instagramScopes,
   metaOAuthConfigured,
   metaRedirectUri,
+  probeInstagramAppId,
 } from "@/lib/instagram/oauth";
 
 /**
@@ -169,6 +170,18 @@ export async function GET() {
         : "Add the Instagram app id and secret from Meta dashboard > Instagram > API setup.",
     });
     if (metaOAuthConfigured()) {
+      const probe = await probeInstagramAppId();
+      if (instagramLoginMode() === "instagram") {
+        checks.push({
+          name: "instagram_app_id",
+          ok: probe.ok,
+          detail: probe.detail,
+          hint: probe.ok
+            ? undefined
+            : "Copy the INSTAGRAM app id from Meta dashboard > Instagram > API setup with Instagram login > Business login settings. The one at the very top of the dashboard is the Facebook app id.",
+        });
+      }
+
       const auth = authorizeUrl("diagnostic-state");
       checks.push({
         name: "instagram_scopes",

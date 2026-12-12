@@ -92,6 +92,65 @@ export function metaOAuthConfigured(): boolean {
 }
 
 /**
+ * Proves which kind of app id is configured, without a browser.
+ *
+ * Instagram Login rejects a Facebook app id at the authorize URL with
+ * "Invalid Request: Request parameters are invalid: Invalid platform app" —
+ * after the merchant has already left the app, with no clue which of the two
+ * ids they copied. Asking the same host the login page uses turns that into a
+ * diagnosis: a 200 means an Instagram app, a 400 platform-app error means the
+ * Facebook app id from the top of the dashboard.
+ *
+ * Nothing here sends the secret.
+ */
+export async function probeInstagramAppId(): Promise<{
+  ok: boolean;
+  kind: 'instagram' | 'facebook' | 'unknown';
+  detail: string;
+}> {
+  const id = metaAppId();
+  if (!id) return { ok: false, kind: 'unknown', detail: 'INSTA_APP_ID is empty' };
+
+  try {
+    const url = new URL('https://www.instagram.com/oauth/authorize');
+    url.searchParams.set('client_id', id);
+    url.searchParams.set('redirect_uri', metaRedirectUri());
+    url.searchParams.set('response_type', 'code');
+    url.searchParams.set('scope', instagramScopes('instagram').join(','));
+    url.searchParams.set('state', 'probe');
+
+    const res = await fetch(url.toString(), {
+      redirect: 'manual',
+      cache: 'no-store',
+      signal: AbortSignal.timeout(15_000),
+    });
+    const body = (await res.text().catch(() => '')).slice(0, 600);
+
+    if (res.status < 400 && !/invalid platform app/i.test(body)) {
+      return { ok: true, kind: 'instagram', detail: `${id} is accepted by instagram.com/oauth/authorize` };
+    }
+    if (/invalid platform app/i.test(body)) {
+      return {
+        ok: false,
+        kind: 'facebook',
+        detail: `${id} is a Facebook app id, not an Instagram one`,
+      };
+    }
+    if (/redirect_uri|redirect uri/i.test(body)) {
+      // The id itself was fine; only the registered URI is wrong.
+      return {
+        ok: true,
+        kind: 'instagram',
+        detail: `app id accepted; the redirect URI is not registered yet (${metaRedirectUri()})`,
+      };
+    }
+    return { ok: false, kind: 'unknown', detail: `HTTP ${res.status}: ${body.slice(0, 200)}` };
+  } catch {
+    return { ok: false, kind: 'unknown', detail: 'Could not reach instagram.com to verify the app id' };
+  }
+}
+
+/**
  * The redirect URI must be byte-identical to the one registered in the Meta app,
  * otherwise Meta rejects the dialog. Explicit env wins; the fallbacks keep local
  * dev and the deployed alias working without extra setup.

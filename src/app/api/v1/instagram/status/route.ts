@@ -8,6 +8,7 @@ import {
   instagramStatus,
   metaOAuthConfigured,
   metaRedirectUri,
+  probeInstagramAppId,
 } from "@/lib/instagram/oauth";
 
 /**
@@ -38,6 +39,9 @@ export async function GET() {
           login_mode: instagramLoginMode(),
           scopes: instagramScopes(),
           redirect_uri: metaRedirectUri(),
+          // Proves which kind of app id is stored. "Invalid platform app" at the
+          // authorize URL means a Facebook app id was pasted into INSTA_APP_ID.
+          app_id_check: await probeInstagramAppId(),
         },
         request_id: requestId,
       },
