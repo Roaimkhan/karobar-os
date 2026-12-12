@@ -634,12 +634,16 @@ export default function AgentSurface({
     } else if (outcome === 'cancelled') {
       setStoreMessage('Instagram connection cancelled.');
     } else if (outcome === 'error') {
-      setStoreError(`Instagram could not be connected (${params.get('reason') ?? 'unknown'}).`);
+      setStoreError(
+        params.get('message') ??
+          `Instagram could not be connected (${params.get('reason') ?? 'unknown'}).`,
+      );
     }
 
     const url = new URL(window.location.href);
     url.searchParams.delete('instagram');
     url.searchParams.delete('reason');
+    url.searchParams.delete('message');
     url.searchParams.delete('ig');
     window.history.replaceState({}, '', url.toString());
   }, [refreshInstagram]);

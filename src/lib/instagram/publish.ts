@@ -3,7 +3,7 @@ import "server-only";
 import { adminClient } from "@/lib/supabase/admin";
 import { AppError } from "@/lib/errors";
 import { openSecret } from "@/lib/crypto";
-import { META_GRAPH_VERSION } from "@/lib/instagram/oauth";
+import { META_GRAPH_VERSION, instagramLoginMode } from "@/lib/instagram/oauth";
 
 /**
  * Instagram publishing (Instagram Graph API, two-step container flow).
@@ -21,7 +21,18 @@ import { META_GRAPH_VERSION } from "@/lib/instagram/oauth";
  * so the caller signs a URL with a long enough window for Meta to ingest it.
  */
 
-const GRAPH = `https://graph.facebook.com/${META_GRAPH_VERSION}`;
+/**
+ * The host depends on the login family, and the two are not interchangeable:
+ * Instagram Login tokens work only on graph.instagram.com, Facebook Login tokens
+ * only on graph.facebook.com. Sending a token to the wrong host returns a 190
+ * "invalid token" that sends you looking for a credential problem that is not
+ * there.
+ */
+function graphBase(): string {
+  return instagramLoginMode() === "instagram"
+    ? `https://graph.instagram.com/${META_GRAPH_VERSION}`
+    : `https://graph.facebook.com/${META_GRAPH_VERSION}`;
+}
 
 export type InstagramAccount = {
   id: string;
@@ -118,7 +129,7 @@ async function graph<T>(
   init: { method: "GET" | "POST"; params?: Record<string, string> },
   token: string,
 ): Promise<T> {
-  const url = new URL(`${GRAPH}${path}`);
+  const url = new URL(`${graphBase()}${path}`);
   const body = new URLSearchParams();
   for (const [k, v] of Object.entries(init.params ?? {})) body.set(k, v);
 

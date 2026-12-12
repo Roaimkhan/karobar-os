@@ -2,7 +2,13 @@ import { NextResponse } from "next/server";
 
 import { requireTenant } from "@/lib/tenancy";
 import { toPublicError } from "@/lib/errors";
-import { instagramStatus, metaOAuthConfigured } from "@/lib/instagram/oauth";
+import {
+  instagramLoginMode,
+  instagramScopes,
+  instagramStatus,
+  metaOAuthConfigured,
+  metaRedirectUri,
+} from "@/lib/instagram/oauth";
 
 /**
  * GET /api/v1/instagram/status
@@ -27,6 +33,11 @@ export async function GET() {
           connected: status.connected,
           username: status.username,
           connect_url: "/api/instagram/connect?return_to=/agent",
+          // Surfaced so a mismatch is visible in the UI and in diagnostics
+          // instead of only in a Meta error page.
+          login_mode: instagramLoginMode(),
+          scopes: instagramScopes(),
+          redirect_uri: metaRedirectUri(),
         },
         request_id: requestId,
       },

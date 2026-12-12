@@ -27,12 +27,42 @@ const GRAPH = "https://graph.facebook.com";
 export const META_GRAPH_VERSION =
   envFirst("INSTA_GRAPH_VERSION", "META_GRAPH_VERSION", "INSTAGRAM_GRAPH_VERSION") ?? "v21.0";
 
-export const INSTAGRAM_SCOPES = [
-  "instagram_basic",
-  "instagram_content_publish",
-  "pages_show_list",
-  "pages_read_engagement",
-] as const;
+/**
+ * The two login families Meta offers, and they are NOT interchangeable.
+ *
+ *  - "instagram": Instagram API with Instagram Login. Signs in with Instagram
+ *    credentials, no Facebook Page needed, calls go to graph.instagram.com and
+ *    every scope is prefixed `instagram_business_`.
+ *  - "facebook": Instagram API with Facebook Login. Signs in with Facebook,
+ *    reaches the account through a linked Page, calls go to graph.facebook.com
+ *    with the `instagram_*` + `pages_*` scopes.
+ *
+ * Meta's rule is one family per app. Mixing them does not degrade gracefully: it
+ * fails before the consent screen with "Invalid Scopes", which looks like a
+ * credential problem and is not.
+ */
+export type InstagramLoginMode = "instagram" | "facebook";
+
+export function instagramLoginMode(): InstagramLoginMode {
+  const explicit = envFirst("INSTA_LOGIN_MODE", "INSTAGRAM_LOGIN_MODE");
+  if (explicit === "facebook" || explicit === "instagram") return explicit;
+  // Default to Instagram Login: it is what a fresh Meta app with the Instagram
+  // product produces, it needs no Facebook Page, and the app id/secret pair the
+  // dashboard shows under "API setup with Instagram login" is what it uses.
+  return "instagram";
+}
+
+/** Scopes for the ACTIVE login family. Read at call time, never frozen. */
+export function instagramScopes(mode: InstagramLoginMode = instagramLoginMode()): string[] {
+  return mode === "instagram"
+    ? ["instagram_business_basic", "instagram_business_content_publish"]
+    : [
+        "instagram_basic",
+        "instagram_content_publish",
+        "pages_show_list",
+        "pages_read_engagement",
+      ];
+}
 
 /**
  * Env aliases.
@@ -77,13 +107,36 @@ export function metaRedirectUri(): string {
   return `${base.replace(/\/+$/, "")}/api/instagram/callback`;
 }
 
+/**
+ * The authorize URL for the active login family.
+ *
+ * Instagram Login has its own host and its own parameters: `force_reauth` (so a
+ * merchant switching accounts is not silently reused) and `enable_fb_login=false`
+ * (so the Instagram dialog does not offer a Facebook sign-in that this app's
+ * scope family cannot honour).
+ */
 export function authorizeUrl(state: string): string {
+  const mode = instagramLoginMode();
+
+  if (mode === "instagram") {
+    const params = new URLSearchParams({
+      client_id: metaAppId() ?? "",
+      redirect_uri: metaRedirectUri(),
+      response_type: "code",
+      scope: instagramScopes(mode).join(","),
+      state,
+      force_reauth: "true",
+      enable_fb_login: "false",
+    });
+    return `https://www.instagram.com/oauth/authorize?${params.toString()}`;
+  }
+
   const params = new URLSearchParams({
     client_id: metaAppId() ?? "",
     redirect_uri: metaRedirectUri(),
     state,
     response_type: "code",
-    scope: INSTAGRAM_SCOPES.join(","),
+    scope: instagramScopes(mode).join(","),
   });
   return `https://www.facebook.com/${META_GRAPH_VERSION}/dialog/oauth?${params.toString()}`;
 }
@@ -145,8 +198,63 @@ async function graphGet<T>(path: string, params: Record<string, string>): Promis
   return json;
 }
 
-/** code -> short-lived user token. */
-export async function exchangeCode(code: string): Promise<string> {
+/**
+ * code -> short-lived token.
+ *
+ * `metaUserId` is the Instagram-scoped user id that the Instagram Login exchange
+ * also returns. It is not the publishable account id — it is the token owner — but
+ * it is what lets a failure say WHICH account answered, so it is passed back.
+ */
+export async function exchangeCode(
+  code: string,
+): Promise<{ token: string; metaUserId: string | null }> {
+  const mode = instagramLoginMode();
+
+  if (mode === "instagram") {
+    // Instagram Login exchanges on api.instagram.com as form data, not as a
+    // graph.facebook.com query. Using the wrong one returns a bare 400 that looks
+    // like a bad code and is actually a bad host.
+    const form = new URLSearchParams({
+      client_id: metaAppId() ?? "",
+      client_secret: metaAppSecret() ?? "",
+      grant_type: "authorization_code",
+      redirect_uri: metaRedirectUri(),
+      code,
+    });
+
+    let res: Response;
+    try {
+      res = await fetch("https://api.instagram.com/oauth/access_token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: form.toString(),
+        cache: "no-store",
+        signal: AbortSignal.timeout(20_000),
+      });
+    } catch {
+      throw new AppError("token_exchange_failed", 502, "Could not reach Instagram to finish connecting.");
+    }
+
+    const json = (await res.json().catch(() => null)) as
+      | {
+          access_token?: string;
+          user_id?: string | number;
+          error_type?: string;
+          error_message?: string;
+        }
+      | null;
+
+    if (!res.ok || !json?.access_token) {
+      const why = json?.error_message ?? `HTTP ${res.status}`;
+      throw new AppError(
+        "token_exchange_failed",
+        502,
+        `Instagram rejected the sign-in: ${why.slice(0, 200)}`,
+      );
+    }
+    return { token: json.access_token, metaUserId: json.user_id ? String(json.user_id) : null };
+  }
+
   const json = await graphGet<{ access_token?: string }>("oauth/access_token", {
     client_id: metaAppId() ?? "",
     client_secret: metaAppSecret() ?? "",
@@ -156,11 +264,34 @@ export async function exchangeCode(code: string): Promise<string> {
   if (!json.access_token) {
     throw new AppError("token_exchange_failed", 502, "Instagram did not return an access token.");
   }
-  return json.access_token;
+  return { token: json.access_token, metaUserId: null };
 }
 
 /** short-lived -> long-lived (~60 days). Falls back to the short token on failure. */
 export async function longLivedToken(shortToken: string): Promise<{ token: string; expiresAt: string | null }> {
+  const mode = instagramLoginMode();
+
+  if (mode === "instagram") {
+    // graph.instagram.com/access_token?grant_type=ig_exchange_token
+    try {
+      const url = new URL("https://graph.instagram.com/access_token");
+      url.searchParams.set("grant_type", "ig_exchange_token");
+      url.searchParams.set("client_secret", metaAppSecret() ?? "");
+      url.searchParams.set("access_token", shortToken);
+      const res = await fetch(url.toString(), { cache: "no-store", signal: AbortSignal.timeout(20_000) });
+      const json = (await res.json().catch(() => null)) as
+        | { access_token?: string; expires_in?: number }
+        | null;
+      if (!res.ok || !json?.access_token) return { token: shortToken, expiresAt: null };
+      return {
+        token: json.access_token,
+        expiresAt: json.expires_in ? new Date(Date.now() + json.expires_in * 1000).toISOString() : null,
+      };
+    } catch {
+      return { token: shortToken, expiresAt: null };
+    }
+  }
+
   try {
     const json = await graphGet<{ access_token?: string; expires_in?: number }>("oauth/access_token", {
       grant_type: "fb_exchange_token",
@@ -193,12 +324,55 @@ export type ConnectedInstagramAccount = {
  * so we look for it and explain plainly when it is missing.
  */
 /** The two-step exchange the callback needs, in one call. */
-export async function exchangeCodeForLongLivedToken(code: string): Promise<{ token: string; expiresAt: string | null }> {
+export async function exchangeCodeForLongLivedToken(code: string): Promise<{
+  token: string;
+  expiresAt: string | null;
+  metaUserId: string | null;
+}> {
   const short = await exchangeCode(code);
-  return longLivedToken(short);
+  const long = await longLivedToken(short.token);
+  return { ...long, metaUserId: short.metaUserId };
 }
 
 export async function resolveInstagramAccount(token: string, scopes: string[]): Promise<ConnectedInstagramAccount> {
+  if (instagramLoginMode() === "instagram") {
+    // Instagram Login: the token IS the Instagram account's. No pages, no
+    // instagram_business_account lookup — /me on graph.instagram.com already
+    // returns the id that publishing needs in the path.
+    const me = await fetch(
+      `https://graph.instagram.com/${META_GRAPH_VERSION}/me?fields=user_id,username,account_type,id&access_token=${encodeURIComponent(token)}`,
+      { cache: "no-store", signal: AbortSignal.timeout(20_000) },
+    );
+    const json = (await me.json().catch(() => null)) as
+      | { user_id?: string; id?: string; username?: string; account_type?: string; error?: { message?: string } }
+      | null;
+
+    const igId = json?.user_id ?? json?.id ?? null;
+    if (!me.ok || !igId) {
+      throw new AppError(
+        "instagram_account_unresolved",
+        409,
+        `Instagram did not return an account for this login${json?.error?.message ? `: ${json.error.message.slice(0, 160)}` : "."} Make sure it is a Business or Creator account.`,
+      );
+    }
+
+    return {
+      igUserId: String(igId),
+      username: json?.username ?? null,
+      accountType: json?.account_type ?? null,
+      pageId: null,
+      pageName: null,
+      token,
+      expiresAt: null,
+      scopes,
+    };
+  }
+
+  return resolveViaFacebookPages(token, scopes);
+}
+
+/** The Facebook Login route: reach the account through the linked Page. */
+async function resolveViaFacebookPages(token: string, scopes: string[]): Promise<ConnectedInstagramAccount> {
   const pages = await graphGet<{
     data?: Array<{
       id: string;

@@ -7,7 +7,7 @@ import {
   metaOAuthConfigured,
   resolveInstagramAccount,
   saveInstagramAccount,
-  INSTAGRAM_SCOPES,
+  instagramScopes,
 } from "@/lib/instagram/oauth";
 
 /**
@@ -19,7 +19,9 @@ import {
  *      someone else's workspace,
  *   2. Meta's `error`/`error_description` is handled before any token talk,
  *   3. exchange the code, then upgrade to a long-lived token,
- *   4. resolve the instagram_business_account behind the granted Page,
+ *   4. resolve the account for the active login family (Instagram Login: /me on
+ *      graph.instagram.com; Facebook Login: the instagram_business_account
+ *      behind the granted Page),
  *   5. seal the token and store it, then redirect to /agent?instagram=connected.
  *
  * Every outcome is a redirect back into the app with a short reason code — the
@@ -65,7 +67,7 @@ export async function GET(req: Request) {
     const { token, expiresAt } = await exchangeCodeForLongLivedToken(code);
 
     // 4. The IG account that can actually publish.
-    const account = await resolveInstagramAccount(token, [...INSTAGRAM_SCOPES]);
+    const account = await resolveInstagramAccount(token, instagramScopes());
 
     // 5. Seal + persist, then land on the workspace.
     const saved = await saveInstagramAccount({ orgId, userId, account, tokenExpiresAt: expiresAt });
@@ -76,8 +78,13 @@ export async function GET(req: Request) {
     });
   } catch (err) {
     if (err instanceof AppError) {
-      // AppError messages are written for merchants, so they can be shown.
-      return back(origin, { instagram: "error", reason: err.code });
+      // A bare code ("token_exchange_failed") tells the merchant nothing. The
+      // code rides along for us, the message is what they read.
+      return back(origin, {
+        instagram: "error",
+        reason: err.code,
+        message: err.message.slice(0, 220),
+      });
     }
     const { body } = toPublicError(err, requestId);
     return back(origin, {

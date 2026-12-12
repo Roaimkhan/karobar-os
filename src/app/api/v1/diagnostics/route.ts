@@ -12,6 +12,13 @@ import {
 } from "@/lib/gemini";
 import { getObject, storageConfigured, S3_BUCKET } from "@/lib/storage/s3";
 import { adminClient } from "@/lib/supabase/admin";
+import {
+  authorizeUrl,
+  instagramLoginMode,
+  instagramScopes,
+  metaOAuthConfigured,
+  metaRedirectUri,
+} from "@/lib/instagram/oauth";
 
 /**
  * GET /api/v1/diagnostics
@@ -148,6 +155,30 @@ export async function GET() {
           hint: healthy ? undefined : "See /api/v1/storage/health for the write path.",
         });
       }
+    }
+
+    // --- Instagram: the exact OAuth request Meta will receive ----------------
+    checks.push({
+      name: "instagram_app",
+      ok: metaOAuthConfigured(),
+      detail: metaOAuthConfigured()
+        ? `login mode "${instagramLoginMode()}", redirect ${metaRedirectUri()}`
+        : "INSTA_APP_ID / INSTA_APP_SECRET missing",
+      hint: metaOAuthConfigured()
+        ? undefined
+        : "Add the Instagram app id and secret from Meta dashboard > Instagram > API setup.",
+    });
+    if (metaOAuthConfigured()) {
+      const auth = authorizeUrl("diagnostic-state");
+      checks.push({
+        name: "instagram_scopes",
+        ok: true,
+        detail: `${instagramScopes().join(", ")} on ${new URL(auth).host}`,
+        hint:
+          instagramLoginMode() === "instagram"
+            ? "These must exist in the Instagram product. If Meta says Invalid Scopes, the app is set up for Facebook Login: set INSTA_LOGIN_MODE=facebook."
+            : "These must exist in Facebook Login. If Meta says Invalid Scopes, the app is set up for Instagram Login: set INSTA_LOGIN_MODE=instagram.",
+      });
     }
 
     // --- the last few failed turns, verbatim --------------------------------
