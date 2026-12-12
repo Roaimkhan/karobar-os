@@ -276,6 +276,9 @@ export async function POST(req: Request) {
               userId: tenant.userId,
               draft,
               photoPath: input.photo_path,
+              // The merchant's art direction, carried from the conversation into
+              // the image prompts exactly as they said it.
+              creativeBrief: draft.creative_brief ?? null,
             })) {
               send({ kind: "progress", ...event });
             }

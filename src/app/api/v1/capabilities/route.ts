@@ -6,6 +6,7 @@ import { createClient } from "@/lib/supabase/server";
 import { toPublicError } from "@/lib/errors";
 import { geminiConfigured, GEMINI_IMAGE_MODEL, GEMINI_TEXT_MODEL } from "@/lib/gemini";
 import { shopifyOAuthConfigured } from "@/lib/shopify/oauth";
+import { instagramStatus, metaOAuthConfigured } from "@/lib/instagram/oauth";
 import { getCredentialSummary } from "@/lib/shopify/credentials";
 
 /**
@@ -77,6 +78,21 @@ export async function GET(req: Request) {
             needs_reconnect: Boolean(store && (!store.auth_mode || store.connection_status !== "connected")),
             store,
           },
+          instagram: await (async () => {
+            // Shaped like `shopify` above so the UI draws one row per channel
+            // with the same component and the same connect/disconnect contract.
+            try {
+              const ig = await instagramStatus(tenant.orgId);
+              return {
+                configured: metaOAuthConfigured(),
+                connected: ig.connected,
+                username: ig.username,
+                connect_url: "/api/instagram/connect?return_to=/agent",
+              };
+            } catch {
+              return { configured: metaOAuthConfigured(), connected: false, username: null };
+            }
+          })(),
           ai: {
             // The single flag the UI keys off.
             geminiConfigured: geminiConfigured(),

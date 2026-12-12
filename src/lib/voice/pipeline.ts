@@ -20,6 +20,8 @@ export async function* runListingPipeline(params: {
   userId: string;
   draft: DraftListing;
   photoPath: string | null;
+  /** The merchant's art direction for the studio shots, verbatim. */
+  creativeBrief?: string | null;
 }): AsyncGenerator<ListingEvent> {
   const { orgId, userId, draft, photoPath } = params;
 
@@ -68,7 +70,7 @@ export async function* runListingPipeline(params: {
   yield {
     event: "product_created",
     message: "Product record created.",
-    data: { product_id: productId },
+    data: { product_id: productId, channel: draft.channel },
   };
 
   // --- 2. Copy + studio images --------------------------------------------
@@ -80,6 +82,7 @@ export async function* runListingPipeline(params: {
       productId,
       createdBy: userId,
       forceRegenerate: false,
+      creativeBrief: params.creativeBrief ?? null,
     });
 
     yield {
@@ -127,7 +130,15 @@ export async function* runListingPipeline(params: {
     message: failed
       ? "Ready, with a problem above. Your product and details are saved."
       : "Listing draft and studio images are ready.",
-    data: { product_id: productId, ok: !failed, ready_to_upload: !failed },
+    data: {
+      product_id: productId,
+      ok: !failed,
+      ready_to_upload: !failed,
+      // Which destination the merchant chose at the start of the conversation.
+      // The card uses this to label the final button: "Upload to Shopify" vs
+      // "Post to Instagram".
+      channel: draft.channel,
+    },
   };
 }
 

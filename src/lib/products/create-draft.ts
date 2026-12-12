@@ -37,19 +37,25 @@ export async function createDraftProductForTenant(params: {
     .maybeSingle();
 
   if (storeErr) throw new AppError("store_lookup_failed", 500, "Could not load the connected store.");
-  if (!store) throw new AppError("no_store", 409, "Connect a Shopify store first.");
+
+  // A store is OPTIONAL now. Instagram is a destination in its own right: a
+  // merchant selling only through the feed has no Shopify store to bind to, and
+  // refusing to create their product would make the Instagram flow impossible.
+  // The column is nullable, and every Shopify write resolves the store itself and
+  // fails with its own message if it is missing.
+  const storeId = store?.id ?? null;
 
   const { data: product, error } = await db
     .from("products")
     .insert({
       org_id: params.orgId,
-      store_id: store.id,
+      store_id: storeId,
       status: "intake",
       title_hint: params.titleHint,
       description_facts: params.descriptionFacts ?? null,
       materials: params.materials ?? [],
       price_minor: params.priceMinor,
-      currency: store.shop_currency ?? null,
+      currency: store?.shop_currency ?? null,
       weight_grams: params.weightGrams ?? null,
       stock_quantity: params.stockQuantity,
       created_by: params.userId,

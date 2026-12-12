@@ -182,7 +182,8 @@ export type ProductPreviewRow = {
 export type ProductRow = {
   id: string;
   org_id: string;
-  store_id: string;
+  /** Null when the workspace sells only through Instagram, with no Shopify store. */
+  store_id: string | null;
   status: ProductStatus;
   title_hint: string | null;
   description_facts: string | null;

@@ -192,6 +192,30 @@ const STUDIO_SHOTS = [
   },
 ];
 
+/**
+ * The merchant's words, made safe to hand to an image model.
+ *
+ * Text rendering is the part models get wrong most often, so when the brief looks
+ * like it is asking for words on the image we say explicitly that the text must
+ * be spelled exactly as given, legible, and not the only subject. For anything
+ * else the brief is passed through as art direction.
+ */
+export function buildStudioPrompt(params: {
+  clause: string;
+  direction: string;
+  brief: string | null;
+}): string {
+  const { clause, direction, brief } = params;
+  if (!brief) return `${clause}\n\nShot direction: ${direction}`;
+
+  const wantsText = /write|text|caption|label|logo|poster|banner|likhna|likho|likh|lafz|naam/i.test(brief);
+  const overlay = wantsText
+    ? "\n\nText on the image is explicitly requested here. Render the requested words exactly as written, spelled character for character, in a clean legible typeface that suits the product, placed so it does not cover the product itself. The product stays the subject; the text must read clearly at thumbnail size."
+    : "";
+
+  return `${clause}\n\nShot direction: ${direction}\n\nThe seller's own art direction for this shot, follow it closely: ${brief}${overlay}`;
+}
+
 /** The non-negotiable fidelity clause on every studio prompt. */
 function fidelityClause(params: { title: string; category: string | null; materials: string[] }): string {
   const materialLine = params.materials.length
@@ -219,6 +243,16 @@ export async function generatePreviewForProduct(params: {
   productId: string;
   createdBy: string;
   forceRegenerate?: boolean;
+  /**
+   * The merchant's own art direction, in their words: "write 'Eid Sale' on the
+   * first image", "warm terracotta background", "put the price in the corner".
+   *
+   * It is appended to every studio prompt (never replacing the fidelity clause,
+   * which is what stops the model from inventing a different product), and it is
+   * part of the fingerprint — so a re-run with different words is a new preview
+   * rather than a silent reuse of the old images.
+   */
+  creativeBrief?: string | null;
 }): Promise<PreviewResult> {
   const db = adminClient();
 
@@ -248,7 +282,11 @@ export async function generatePreviewForProduct(params: {
     throw new AppError("source_image_required", 409, "Upload a product photo before generating a preview.");
   }
 
-  const fingerprint = generationFingerprint(facts, "product_preview");
+  const brief = params.creativeBrief?.trim() ? params.creativeBrief.trim().slice(0, 600) : null;
+  const fingerprint = generationFingerprint(
+    brief ? ({ ...facts, creative_brief: brief } as typeof facts) : facts,
+    "product_preview",
+  );
   const usingGemini = geminiConfigured();
 
   // --- Reuse an identical, still-valid preview -----------------------------
@@ -401,7 +439,7 @@ export async function generatePreviewForProduct(params: {
       const settled = await Promise.allSettled(
         STUDIO_SHOTS.map(async (shot) => {
           const img = await generateStudioImage({
-            prompt: `${clause}\n\nShot direction: ${shot.direction}`,
+            prompt: buildStudioPrompt({ clause, direction: shot.direction, brief }),
             sourceImage: source,
             // Uniform 1:1 at 1K for every shot — a mixed set of frames made the
             // single studio card jump size as the merchant paged through it.

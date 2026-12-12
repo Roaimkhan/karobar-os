@@ -17,6 +17,12 @@ export const VoiceTurnSchema = z.object({
   title: z.string().max(200).nullable().default(null),
   description: z.string().max(4000).nullable().default(null),
   tags: z.array(z.string().max(60)).max(12).default([]),
+  /**
+   * The merchant's own art direction for the studio images, in their words:
+   * "pehli image pe 'Eid Sale' likhna", "background warm terracotta rakho".
+   * Free text, used verbatim in the image prompt.
+   */
+  creative_brief: z.string().max(600).nullable().default(null),
   missing_fields: z.array(z.enum(["price", "inventory", "channel"])).default([]),
   follow_up_question_urdu: z.string().max(400).nullable().default(null),
   ready_for_studio_images: z.boolean().default(false),
@@ -33,6 +39,7 @@ export type DraftListing = {
   title: string | null;
   description: string | null;
   tags: string[];
+  creative_brief: string | null;
 };
 
 export const EMPTY_DRAFT: DraftListing = {
@@ -43,6 +50,7 @@ export const EMPTY_DRAFT: DraftListing = {
   title: null,
   description: null,
   tags: [],
+  creative_brief: null,
 };
 
 export type ChatTurn = { role: "user" | "agent"; text: string };
@@ -94,6 +102,11 @@ export function mergeDraft(
     title: pick("title", turn.title),
     description: pick("description", turn.description),
     tags: pick("tags", turn.tags),
+    // The brief is different from every other slot: it is the one field the
+    // merchant is LIKELY to change their mind about ("no, write the price
+    // instead"), so a later brief always wins. Nothing downstream depends on its
+    // stability, unlike price or stock.
+    creative_brief: turn.creative_brief?.trim() || current.creative_brief,
   };
 
   return { draft, conflicts };

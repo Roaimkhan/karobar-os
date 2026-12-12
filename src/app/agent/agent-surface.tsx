@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 
@@ -580,7 +580,96 @@ export default function AgentSurface({
   const [activeImage, setActiveImage] = useState(0);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [shopifyNeedsReconnect, setShopifyNeedsReconnect] = useState(false);
+  const [instagramNeedsReconnect, setInstagramNeedsReconnect] = useState(false);
+  /** The caption shown in the card; seeded from the agent's copy, editable. */
+  const [igCaption, setIgCaption] = useState<string>('');
+  const [igCarousel, setIgCarousel] = useState(true);
+  // Seed the caption from the agent's copy, but never overwrite what the
+  // merchant has typed: they own the caption the moment they edit it.
+  const captionTouchedRef = useRef(false);
+  useEffect(() => {
+    if (captionTouchedRef.current) return;
+    if (draft.description) setIgCaption(draft.description.slice(0, 2200));
+  }, [draft.description]);
   const [uploadState, setUploadState] = useState<'idle' | 'uploading' | 'done'>('idle');
+
+  /**
+   * Instagram connection, mirroring the Shopify row.
+   *
+   * Read from the server rather than from a prop so the state survives every
+   * path that returns here (OAuth popup or full redirect) without the page having
+   * to know about it.
+   */
+  const [ig, setIg] = useState<{ configured: boolean; connected: boolean; username: string | null }>({
+    configured: false,
+    connected: false,
+    username: null,
+  });
+  const [igBusy, setIgBusy] = useState(false);
+
+  const refreshInstagram = useCallback(async () => {
+    try {
+      const res = await fetch('/api/v1/instagram/status', { cache: 'no-store' });
+      const json = await res.json().catch(() => ({}));
+      if (json?.data) setIg(json.data);
+    } catch {
+      /* status is advisory; the publish call is the source of truth */
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshInstagram();
+  }, [refreshInstagram]);
+
+  // The OAuth callback returns to /agent?instagram=connected (or =error&reason=).
+  // Surface it once, then strip the query so a refresh does not repeat it.
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const outcome = params.get('instagram');
+    if (!outcome) return;
+
+    if (outcome === 'connected') {
+      setStoreMessage(`Instagram connected${params.get('ig') ? ` — @${params.get('ig')}` : ''}.`);
+      void refreshInstagram();
+    } else if (outcome === 'cancelled') {
+      setStoreMessage('Instagram connection cancelled.');
+    } else if (outcome === 'error') {
+      setStoreError(`Instagram could not be connected (${params.get('reason') ?? 'unknown'}).`);
+    }
+
+    const url = new URL(window.location.href);
+    url.searchParams.delete('instagram');
+    url.searchParams.delete('reason');
+    url.searchParams.delete('ig');
+    window.history.replaceState({}, '', url.toString());
+  }, [refreshInstagram]);
+
+  const disconnectInstagramAccount = async () => {
+    setIgBusy(true);
+    setStoreError(null);
+    try {
+      const res = await fetch('/api/v1/instagram/disconnect', { method: 'POST' });
+      if (!res.ok) {
+        const json = await res.json().catch(() => ({}));
+        throw new Error(json?.error?.message ?? 'Could not disconnect Instagram.');
+      }
+      setIg({ ...ig, connected: false, username: null });
+      setStoreMessage('Instagram disconnected.');
+    } catch (err) {
+      setStoreError(err instanceof Error ? err.message : 'Could not disconnect Instagram.');
+    } finally {
+      setIgBusy(false);
+    }
+  };
+
+  /**
+   * Which destination this conversation is for.
+   *
+   * The channel comes from what the merchant said (the model classifies it), and
+   * an explicit Instagram choice wins: if they said "Instagram" the card offers
+   * Instagram even when a Shopify store happens to be connected.
+   */
+  const isInstagramRun = draft.channel === 'instagram';
 
   /**
    * Mirror live state into the active session after every meaningful change.
@@ -926,6 +1015,59 @@ export default function AgentSurface({
       setUploadError(err instanceof Error ? err.message : 'The upload did not complete.');
       setUploadState('idle');
       status.finish('Publish failed', 'error');
+    }
+  };
+
+  /**
+   * Posting to Instagram: the same approval the Shopify path asks for, with the
+   * merchant's own caption and an explicit choice of one image or a carousel.
+   *
+   * An idempotency key is generated per press so a double-click cannot
+   * double-post — Instagram has no "undo" and a duplicate post is public.
+   */
+  const postToInstagram = async (opts: { selectedIndex: number; caption: string; carousel: boolean }) => {
+    if (!createdProductId) return;
+    setUploadError(null);
+    setUploadState('uploading');
+    status.start('Posting to Instagram…');
+    try {
+      const res = await fetch(`/api/v1/products/${createdProductId}/instagram`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': `ig-${createdProductId}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+        },
+        body: JSON.stringify({
+          confirm: true,
+          caption: opts.caption?.trim() ? opts.caption.trim() : null,
+          single: !opts.carousel,
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+
+      if (json?.error?.code === 'instagram_needs_reconnect' || json?.error?.code === 'instagram_not_connected') {
+        setInstagramNeedsReconnect(true);
+        setUploadError(json?.error?.message ?? 'Instagram needs reconnecting.');
+        setUploadState('idle');
+        status.finish('Instagram needs reconnecting', 'error');
+        return;
+      }
+      if (!res.ok) throw new Error(json?.error?.message ?? 'The post did not complete.');
+
+      setShopifyAdminUrl(json?.data?.permalink ?? null);
+      setUploadState('done');
+      status.finish('Posted to Instagram', 'ok');
+      setRunEvents((prev) => [
+        ...prev,
+        {
+          message: json?.data?.note ?? 'Posted to Instagram.',
+          tone: 'ok',
+        },
+      ]);
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : 'The post did not complete.');
+      setUploadState('idle');
+      status.finish('Post failed', 'error');
     }
   };
 
@@ -1514,6 +1656,34 @@ export default function AgentSurface({
             Connected -> Disconnect. Not connected -> a small address field and
             Connect, using the same OAuth install route the dashboard uses. */}
         <div className="flex items-center gap-2.5 relative">
+          {/* Instagram sits next to Shopify, with the same two states. It is only
+              offered when the deployment actually has a Meta app configured, so a
+              missing app id is never mistaken for the merchant's mistake. */}
+          {ig.configured && (
+            <button
+              type="button"
+              onClick={() => {
+                if (ig.connected) {
+                  void disconnectInstagramAccount();
+                } else {
+                  window.location.href = '/api/instagram/connect?return_to=/agent';
+                }
+              }}
+              disabled={igBusy}
+              title={ig.connected ? `Connected as @${ig.username ?? 'instagram'}` : 'Connect an Instagram account'}
+              className="px-4 py-2 rounded-full bg-gradient-to-r from-[#b3386b] via-[#c13584] to-[#e1306c] hover:brightness-110 text-white text-xs sm:text-sm font-semibold flex items-center gap-2 shadow-[0_6px_20px_rgba(193,53,132,0.4)] border border-pink-200/25 transition-all disabled:opacity-60 cursor-pointer"
+            >
+              <span className={`w-2 h-2 rounded-full ${ig.connected ? 'bg-emerald-300' : 'bg-white/70'}`} />
+              <span>
+                {igBusy
+                  ? 'Working…'
+                  : ig.connected
+                    ? `@${ig.username ?? 'instagram'}`
+                    : 'Connect Instagram'}
+              </span>
+            </button>
+          )}
+
           {storeConnected || storeNeedsRenewal ? (
             <button
               type="button"
@@ -1799,18 +1969,37 @@ export default function AgentSurface({
               Attach a photo, speak your voice prompt — auto-list on Shopify &amp; Instagram.
             </p>
 
-            {/* Face 1 (Store Not Connected) vs Face 2 (Store Connected) */}
-            {!storeConnected && !storeNeedsRenewal ? (
-              <div className="mt-5 mb-4 flex flex-col items-center">
+            {/* Destination gate.
+                Either channel is enough to start: a merchant who sells only
+                through Instagram must not be forced to create a Shopify store
+                first. When neither is connected, both ways in are offered side by
+                side instead of a single Shopify-only dead end. */}
+            {!(storeConnected || storeNeedsRenewal || ig.connected) ? (
+              <div className="mt-5 mb-4 flex flex-col sm:flex-row items-center justify-center gap-2.5">
                 <Link
                   href="/dashboard"
-                  className="group relative inline-flex items-center gap-2.5 px-6 py-3 rounded-full bg-[#1c2033]/95 hover:bg-[#252a42] text-white border border-[#95BF47]/45 hover:border-[#95BF47]/80 shadow-[0_12px_32px_rgba(0,0,0,0.5)] transition-all duration-300 cursor-pointer"
+                  className="group relative inline-flex items-center gap-2.5 px-5 py-3 rounded-full bg-[#1c2033]/95 hover:bg-[#252a42] text-white border border-[#95BF47]/45 hover:border-[#95BF47]/80 shadow-[0_12px_32px_rgba(0,0,0,0.5)] transition-all duration-300 cursor-pointer"
                 >
                   <ShopifyLogo className="w-4 h-4" />
                   <span className="text-sm sm:text-[15px] font-bold text-white">
-                    Connect Your Shopify Store
+                    Connect Shopify Store
                   </span>
                 </Link>
+
+                {ig.configured && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      window.location.href = '/api/instagram/connect?return_to=/agent';
+                    }}
+                    className="group relative inline-flex items-center gap-2.5 px-5 py-3 rounded-full bg-gradient-to-r from-[#b3386b] via-[#c13584] to-[#e1306c] hover:brightness-110 text-white border border-pink-200/30 shadow-[0_12px_32px_rgba(193,53,132,0.35)] transition-all duration-300 cursor-pointer"
+                  >
+                    <InstagramLogo className="w-4 h-4" />
+                    <span className="text-sm sm:text-[15px] font-bold text-white">
+                      Connect Instagram
+                    </span>
+                  </button>
+                )}
               </div>
             ) : (
               <>
@@ -1948,14 +2137,35 @@ export default function AgentSurface({
                       }}
                       images={studioImages}
                       isPublishing={uploadState === 'uploading'}
-                      needsReconnect={shopifyNeedsReconnect}
+                      needsReconnect={isInstagramRun ? instagramNeedsReconnect : shopifyNeedsReconnect}
                       statusMessage={uploadError}
                       publishedUrl={shopifyAdminUrl}
+                      destination={isInstagramRun ? 'instagram' : 'shopify'}
+                      caption={igCaption}
+                      carousel={igCarousel}
+                      onCarouselChange={setIgCarousel}
+                      onCaptionChange={(v) => {
+                        captionTouchedRef.current = true;
+                        setIgCaption(v);
+                      }}
                       onPublishToShopify={(payload) => {
-                        const idx = (payload as { selectedIndex?: number } | null)?.selectedIndex;
-                        void uploadToShopify(typeof idx === 'number' ? idx : activeImage);
+                        const p = payload as { selectedIndex?: number; caption?: string; carousel?: boolean } | null;
+                        const idx = typeof p?.selectedIndex === 'number' ? p.selectedIndex : activeImage;
+                        if (isInstagramRun) {
+                          void postToInstagram({
+                            selectedIndex: idx,
+                            caption: p?.caption ?? igCaption,
+                            carousel: p?.carousel ?? igCarousel,
+                          });
+                          return;
+                        }
+                        void uploadToShopify(idx);
                       }}
                       onReconnectShopify={() => {
+                        if (isInstagramRun) {
+                          window.location.href = '/api/instagram/connect?return_to=/agent';
+                          return;
+                        }
                         setForceConnectForm(true);
                         setStoreMenuOpen(true);
                         setUploadError(null);

@@ -104,6 +104,17 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
           return { status: 200, body, value: body };
         }
 
+        // A store is optional on the product row now (Instagram-only sellers).
+        // Shopify publishing obviously is not, so refuse with a message that
+        // names the real missing thing rather than crashing on a null id.
+        if (!product.store_id) {
+          throw new AppError(
+            "no_store",
+            409,
+            "This product is not linked to a Shopify store. Connect a store, or post it to Instagram instead.",
+          );
+        }
+
         const jobId = await enqueuePublishJob({
           orgId: tenant.orgId,
           storeId: product.store_id,

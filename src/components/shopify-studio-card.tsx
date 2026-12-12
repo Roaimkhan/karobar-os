@@ -149,6 +149,16 @@ type StudioCardProps = {
   needsReconnect?: boolean;
   publishedUrl?: string | null;
   statusMessage?: string | null;
+  /** Where the merchant is publishing. Drives the button, the caption box and
+   *  the labels — one card, two destinations, so the two flows stay identical
+   *  in behaviour instead of drifting apart in two files. */
+  destination?: 'shopify' | 'instagram' | null;
+  /** Caption the merchant can edit before an Instagram post. */
+  caption?: string | null;
+  onCaptionChange?: (value: string) => void;
+  /** Instagram-specific: post one image or the whole set as a carousel. */
+  carousel?: boolean;
+  onCarouselChange?: (value: boolean) => void;
 };
 
 export default function ShopifyStudioCard({
@@ -159,8 +169,14 @@ export default function ShopifyStudioCard({
   isPublishing = false,
   needsReconnect = false,
   publishedUrl = null,
-  statusMessage = null
+  statusMessage = null,
+  destination = null,
+  caption = null,
+  onCaptionChange,
+  onCarouselChange,
+  carousel = true
 }: StudioCardProps) {
+  const isInstagram = destination === 'instagram';
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [imageError, setImageError] = useState(false);
 
@@ -199,9 +215,11 @@ export default function ShopifyStudioCard({
   const activeVariant = variants[safeIndex];
 
   const title = product.title || 'Hand-Painted Daisy Floral Decorative Bottle';
-  const channelLabel = product.channel
-    ? `${String(product.channel).toUpperCase()} • Plain Minimal Studio`
-    : 'SHOPIFY • Plain Minimal Studio';
+  const channelLabel = isInstagram
+    ? 'INSTAGRAM POST • Plain Minimal Studio'
+    : product.channel
+      ? `${String(product.channel).toUpperCase()} • Plain Minimal Studio`
+      : 'SHOPIFY • Plain Minimal Studio';
   const description =
     product.description ||
     'Clean, minimalist studio listing prepared from your product photo and voice details with a plain neutral backdrop.';
@@ -251,7 +269,10 @@ export default function ShopifyStudioCard({
           },
           selectedImage: activeVariant,
           selectedIndex: safeIndex,
-          images: orderedImages
+          images: orderedImages,
+          // Instagram needs to know the scope; Shopify ignores it.
+          carousel,
+          caption
         });
       }
     } catch (err) {
@@ -400,10 +421,46 @@ export default function ShopifyStudioCard({
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-amber-400/20 hover:bg-amber-400/30 text-amber-100 font-medium border border-amber-300/30 transition"
                 >
                   <RefreshCw className="w-3.5 h-3.5" />
-                  <span>Reconnect Shopify</span>
+                  <span>{isInstagram ? 'Reconnect Instagram' : 'Reconnect Shopify'}</span>
                 </button>
               )}
             </div>
+          </div>
+        )}
+
+        {/* Instagram only: the caption is the merchant's copy, editable here so
+            they are never forced to accept what the agent wrote. */}
+        {isInstagram && (
+          <div className="mt-4">
+            <div className="flex items-center justify-between mb-1.5">
+              <span className="text-[10px] font-semibold tracking-[0.12em] uppercase text-zinc-400">
+                Caption
+              </span>
+              <span className="text-[10px] text-zinc-500">
+                {(caption ?? '').length}/2200
+              </span>
+            </div>
+            <textarea
+              value={caption ?? ''}
+              onChange={(e) => onCaptionChange?.(e.target.value.slice(0, 2200))}
+              rows={4}
+              placeholder="Write the caption buyers will see…"
+              className="w-full resize-none rounded-xl bg-black/25 border border-white/12 text-zinc-100 text-xs leading-relaxed px-3 py-2.5 outline-none focus:border-white/30 placeholder:text-zinc-500"
+            />
+            {variants.length > 1 && (
+              <label className="mt-2 flex items-center gap-2 text-[11px] text-zinc-300 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={carousel}
+                  onChange={(e) => onCarouselChange?.(e.target.checked)}
+                  className="accent-emerald-400"
+                />
+                <span>
+                  Post all {variants.length} images as a carousel
+                  <span className="text-zinc-500"> (otherwise just the selected one)</span>
+                </span>
+              </label>
+            )}
           </div>
         )}
 
@@ -421,7 +478,7 @@ export default function ShopifyStudioCard({
             rel="noreferrer"
             className="mt-3 block text-center text-xs font-medium text-emerald-300 hover:text-emerald-200 underline underline-offset-4"
           >
-            View Published Product on Shopify
+            {isInstagram ? 'View the post on Instagram' : 'View Published Product on Shopify'}
           </a>
         )}
 
@@ -436,12 +493,12 @@ export default function ShopifyStudioCard({
             {isPublishing ? (
               <>
                 <RefreshCw className="w-4 h-4 animate-spin" />
-                <span>Publishing to Shopify…</span>
+                <span>{isInstagram ? 'Posting to Instagram…' : 'Publishing to Shopify…'}</span>
               </>
             ) : (
               <>
                 <UploadCloud className="w-4 h-4 text-emerald-300" />
-                <span>Publish to Shopify</span>
+                <span>{isInstagram ? 'Post to Instagram' : 'Publish to Shopify'}</span>
               </>
             )}
           </button>
