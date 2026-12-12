@@ -122,19 +122,28 @@ export async function POST(req: Request) {
     // A storage path must live under this tenant's prefix; the client cannot
     // point the model at another workspace's object.
     let image: { mimeType: string; base64: string } | null = null;
+    /** The photo exists but storage would not return it — say so, keep going. */
+    let photoUnavailable = false;
 
     if (input.image_path) {
       if (!input.image_path.startsWith(`${tenant.orgId}/`)) {
         throw new AppError("invalid_image_path", 422, "That photo does not belong to this workspace.");
       }
-      const stored = await getObject(input.image_path).catch(() => null);
-      if (!stored) {
-        throw new AppError("image_missing", 422, "That photo could not be loaded. Re-upload it and try again.");
+      // Object storage failing must not take the conversation down with it: the
+      // merchant can still fill slots by voice. We record the problem and carry
+      // on text-only rather than returning an error that looks like a dead agent.
+      const stored = await getObject(input.image_path).catch((err) => {
+        console.error("[voice/turn] storage read failed", requestId, err instanceof Error ? err.message : err);
+        return null;
+      });
+      if (stored) {
+        image = {
+          mimeType: stored.contentType || "image/jpeg",
+          base64: stored.body.toString("base64"),
+        };
+      } else {
+        photoUnavailable = true;
       }
-      image = {
-        mimeType: stored.contentType || "image/jpeg",
-        base64: stored.body.toString("base64"),
-      };
     } else if (input.image_inline_base64) {
       image = {
         mimeType: input.image_mime_type || "image/jpeg",
@@ -249,6 +258,7 @@ export async function POST(req: Request) {
             conflicts,
             model,
             auto_started: ready && Boolean(input.photo_path),
+            photo_unavailable: photoUnavailable,
           });
 
           // Once both numbers exist the run starts on its own. The merchant is
@@ -286,6 +296,8 @@ export async function POST(req: Request) {
       },
     });
   } catch (err) {
+    // The message is logged with the request id; the response carries a short,
+    // non-sensitive detail so "could not answer" is never the only clue.
     console.error("[voice/turn]", requestId, err);
     // A provider-side rejection of the clip/photo is the merchant's input, not a
     // server crash — report it as such instead of a generic 500.
@@ -308,6 +320,14 @@ export async function POST(req: Request) {
       );
     }
     const { status, body } = toPublicError(err, requestId);
+    // Attach the underlying message for non-AppError failures, trimmed: a bare
+    // "could not answer" gives the merchant (and us) nothing to act on.
+    if (!(err instanceof AppError)) {
+      const detail = err instanceof Error ? err.message.slice(0, 180) : "unknown error";
+      const typed = body as { error: { code: string; message: string; detail?: string } };
+      typed.error.code = typed.error.code || "voice_turn_failed";
+      typed.error.detail = detail;
+    }
     return NextResponse.json(body, { status });
   }
 }

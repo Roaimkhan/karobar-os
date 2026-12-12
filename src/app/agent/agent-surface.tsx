@@ -769,7 +769,10 @@ export default function AgentSurface({
 
       if (!res.ok) {
         const json = await res.json().catch(() => ({}));
-        throw new Error(json?.error?.message ?? 'The agent could not answer that.');
+        // Prefer the server's own explanation (it may carry a `detail`) over a
+        // generic line, so a failure is actionable rather than mysterious.
+        const detail = json?.error?.detail ? ` (${json.error.detail})` : '';
+        throw new Error((json?.error?.message ?? 'The agent could not answer that.') + detail);
       }
       if (!res.body) throw new Error('The agent sent no data. Please try again.');
 
@@ -787,6 +790,9 @@ export default function AgentSurface({
         }
 
         if (event.kind === 'voice') {
+          if (event.photo_unavailable) {
+            setNotice('The photo could not be read, so this answer is text-only. Re-attach it when you can.');
+          }
           setDraft(event.draft);
           setMissingFields(event.missing_fields ?? []);
           setReady(Boolean(event.ready_for_studio_images));

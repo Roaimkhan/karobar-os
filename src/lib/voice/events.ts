@@ -54,6 +54,8 @@ export type ListingTurnEvent = {
   model: string;
   /** True when this turn opened the gate and the run below started on its own. */
   auto_started: boolean;
+  /** The photo exists but storage would not return it; the turn ran text-only. */
+  photo_unavailable?: boolean;
 };
 
 /** NDJSON: one JSON object per line, so partial chunks can be parsed safely. */
