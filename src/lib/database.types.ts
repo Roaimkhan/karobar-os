@@ -137,9 +137,11 @@ export type InstagramAccountRow = {
 
 export type InstagramCredentialRow = {
   instagram_account_id: string;
-  ciphertext: string;
-  iv: string;
-  auth_tag: string;
+  /** base64 text — these were bytea once, which silently stored the base64
+   *  string's utf8 bytes and made the auth tag the wrong length. */
+  ct_b64: string;
+  iv_b64: string;
+  tag_b64: string;
   key_version: number;
   created_at: string;
   updated_at: string;
@@ -381,7 +383,7 @@ export type Database = {
       connection_attempts: TableDef<ConnectionAttemptRow, "org_id" | "shop_domain" | "grant_type" | "status">;
       shopify_oauth_states: TableDef<ShopifyOAuthStateRow, "state" | "org_id" | "user_id" | "shop_domain">;
       instagram_accounts: TableDef<InstagramAccountRow, "org_id" | "ig_user_id">;
-      instagram_credentials: TableDef<InstagramCredentialRow, "instagram_account_id" | "ciphertext" | "iv" | "auth_tag">;
+      instagram_credentials: TableDef<InstagramCredentialRow, "instagram_account_id" | "ct_b64" | "iv_b64" | "tag_b64">;
       instagram_oauth_states: TableDef<InstagramOAuthStateRow, "state" | "org_id" | "user_id">;
       product_previews: TableDef<
         ProductPreviewRow,

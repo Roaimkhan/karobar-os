@@ -777,10 +777,13 @@ export async function saveInstagramAccount(params: {
   const { error: credErr } = await db.from("instagram_credentials").upsert(
     {
       instagram_account_id: row.id,
-      // Stored base64, the same shape the Shopify credential table uses.
-      ciphertext: sealed.ciphertext.toString("base64"),
-      iv: sealed.iv.toString("base64"),
-      auth_tag: sealed.authTag.toString("base64"),
+      // base64 in base64-named TEXT columns, the same shape Shopify uses.
+      // Writing these into bytea columns stored the base64 string's utf8 bytes
+      // instead of the 16 raw bytes, so the auth tag was 24 chars long and
+      // every decrypt failed with "Invalid authentication tag length".
+      ct_b64: sealed.ciphertext.toString("base64"),
+      iv_b64: sealed.iv.toString("base64"),
+      tag_b64: sealed.authTag.toString("base64"),
       key_version: sealed.keyVersion,
       updated_at: new Date().toISOString(),
     },

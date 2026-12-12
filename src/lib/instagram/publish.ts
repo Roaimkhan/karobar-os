@@ -99,7 +99,7 @@ export async function loadInstagramAccount(orgId: string): Promise<InstagramAcco
 
   const { data: cred } = await db
     .from("instagram_credentials")
-    .select("ciphertext, iv, auth_tag, key_version")
+    .select("ct_b64, iv_b64, tag_b64, key_version")
     .eq("instagram_account_id", row.id)
     .maybeSingle();
 
@@ -111,10 +111,21 @@ export async function loadInstagramAccount(orgId: string): Promise<InstagramAcco
     );
   }
 
+  // Guard the shape explicitly: a wrong-length tag used to surface as the
+  // opaque "Invalid authentication tag length" deep inside node:crypto.
+  const tagBytes = Buffer.from((cred.tag_b64 as string | null) ?? "", "base64");
+  if (tagBytes.length !== 16) {
+    throw new AppError(
+      "instagram_credentials_corrupt",
+      409,
+      "The saved Instagram login is not readable. Reconnect the account — the login has to be stored again.",
+    );
+  }
+
   const token = openSecret({
-    ciphertext: Buffer.from(cred.ciphertext as string, "base64"),
-    iv: Buffer.from(cred.iv as string, "base64"),
-    authTag: Buffer.from(cred.auth_tag as string, "base64"),
+    ciphertext: Buffer.from(cred.ct_b64 as string, "base64"),
+    iv: Buffer.from(cred.iv_b64 as string, "base64"),
+    authTag: tagBytes,
     keyVersion: (cred.key_version as number | null) ?? 1,
   });
 
