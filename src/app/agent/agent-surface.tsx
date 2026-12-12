@@ -606,6 +606,8 @@ export default function AgentSurface({
     username: null,
   });
   const [igBusy, setIgBusy] = useState(false);
+  const [igToken, setIgToken] = useState('');
+  const [igTokenError, setIgTokenError] = useState<string | null>(null);
 
   const refreshInstagram = useCallback(async () => {
     try {
@@ -659,6 +661,41 @@ export default function AgentSurface({
    */
   const DEV_MODE_NOTE =
     'Meta only lets accounts with an app role (Instagram Tester) connect while the app is in Development mode.';
+
+  /**
+   * The escape hatch: connect with a dashboard-generated token.
+   *
+   * Sent once over HTTPS, verified server-side against Graph, then sealed. It is
+   * cleared from component state immediately so it does not linger in memory.
+   */
+  const connectWithToken = async () => {
+    setIgBusy(true);
+    setIgTokenError(null);
+    const token = igToken.trim();
+    setIgToken('');
+    try {
+      const res = await fetch('/api/v1/instagram/connect-token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ access_token: token, confirm: true }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(json?.error?.message ?? 'That token was not accepted.');
+      setIg({
+        configured: true,
+        connected: true,
+        username: json?.data?.username ?? null,
+      });
+      setStoreMenuOpen(false);
+      setStoreMessage(
+        `Instagram connected${json?.data?.username ? ` — @${json.data.username}` : ''}.`,
+      );
+    } catch (err) {
+      setIgTokenError(err instanceof Error ? err.message : 'That token was not accepted.');
+    } finally {
+      setIgBusy(false);
+    }
+  };
 
   const disconnectInstagramAccount = async () => {
     setIgBusy(true);
@@ -1814,6 +1851,46 @@ export default function AgentSurface({
               {storeMessage && <p className="mt-2 text-[11px] text-emerald-300">{storeMessage}</p>}
             </div>
           )}
+
+          {/* Direct-token fallback.
+              OAuth can fail in three places that never reach our callback
+              (unregistered redirect URI, Development mode, unaccepted tester
+              invite) and none of them can be diagnosed from here. Meta's
+              dashboard can generate a long-lived token for an account you own,
+              and that token needs none of it. Tucked into this menu on purpose:
+              it is a debugging aid, not the product flow. */}
+          {storeMenuOpen && ig.configured && (
+            <div className="absolute right-0 top-[46px] z-50 mt-[56px] w-[288px] rounded-2xl border border-white/12 bg-[#12141f]/97 backdrop-blur-xl p-3 shadow-[0_20px_50px_rgba(0,0,0,0.6)]">
+              <p className="text-[10px] font-semibold tracking-[0.12em] uppercase text-slate-400">
+                Instagram token (fallback)
+              </p>
+              <p className="mt-1 text-[11px] leading-relaxed text-slate-400">
+                Only if Connect Instagram fails on instagram.com. Paste a long-lived
+                token from Meta → Instagram → API setup → Generate token.
+              </p>
+              <input
+                type="password"
+                value={igToken}
+                onChange={(e) => setIgToken(e.target.value)}
+                placeholder="IGAA…"
+                autoComplete="off"
+                spellCheck={false}
+                className="mt-2 w-full rounded-xl border border-white/12 bg-[#0b0d16] px-3 py-2 text-[12px] text-slate-100 placeholder:text-slate-600 focus:border-pink-400/50 focus:outline-none"
+              />
+              <button
+                type="button"
+                disabled={igToken.trim().length < 20 || igBusy}
+                onClick={() => void connectWithToken()}
+                className="mt-2 w-full rounded-full bg-gradient-to-r from-[#b3386b] to-[#e1306c] hover:brightness-110 disabled:opacity-40 px-3 py-2 text-[12px] font-semibold text-white cursor-pointer"
+              >
+                {igBusy ? 'Connecting…' : 'Connect with token'}
+              </button>
+              {igTokenError && (
+                <p className="mt-2 text-[11px] leading-snug text-rose-300">{igTokenError}</p>
+              )}
+            </div>
+          )}
+
         </div>
       </header>
 
