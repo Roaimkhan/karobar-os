@@ -46,6 +46,11 @@ export async function middleware(request: NextRequest) {
     // opener and closes the window. If it were gated, a lapsed session would leave
     // a login page in the popup and the dashboard waiting forever.
     path === "/shopify/complete" ||
+    // Meta and Shopify both require a publicly reachable privacy policy and a
+    // documented data-deletion path before an app can leave Development mode.
+    // Gating these behind a login made the app un-reviewable.
+    path === "/privacy" ||
+    path === "/data-deletion" ||
     // Shopify redirects the merchant's browser here with a signed query string.
     // The handler verifies HMAC + single-use state + session itself and redirects
     // with a short error code, so middleware must not intercept it with JSON.
